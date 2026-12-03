@@ -54,6 +54,7 @@ class DeviceInfo:
 
     device_id: str
     firmware: str
+    variant: str | None
     mode: str
     catalog: str
     profile_count: int
@@ -62,10 +63,15 @@ class DeviceInfo:
 
     @classmethod
     def from_json(cls, data: dict[str, Any]) -> DeviceInfo:
-        """Parse a device-info response; an empty profile or model becomes None."""
+        """Parse a device-info response; an empty profile or model becomes None.
+
+        variant identifies the hardware an image runs on; firmware that predates it
+        sends none.
+        """
         return cls(
             device_id=data["device_id"],
             firmware=data["fw"],
+            variant=data.get("variant") or None,
             mode=data["mode"],
             catalog=data["catalog"],
             profile_count=data["profile_count"],
@@ -175,6 +181,7 @@ class State:
     boot_id: str
     uptime_ms: int
     firmware: str
+    variant: str | None
     mode: str
     catalog: str
     record: Record | None
@@ -186,7 +193,8 @@ class State:
         """Parse a state response; without a live record, record is None.
 
         The device sends "record": null as long as it has no live record, for
-        example without profile or right after the start.
+        example without profile or right after the start. Firmware that predates
+        variants sends no variant.
         """
         live = data["record"]
         records = live["records"] if live is not None else []
@@ -196,6 +204,7 @@ class State:
             boot_id=state["boot_id"],
             uptime_ms=state["uptime_ms"],
             firmware=state["firmware"],
+            variant=state.get("variant") or None,
             mode=state["mode"],
             catalog=state["catalog"],
             record=Record.from_json(records[0]) if records else None,
@@ -209,6 +218,7 @@ class FirmwareRelease:
     """Release from manifest.json of the firmware repository."""
 
     version: str
+    variant: str
     url: str
     sha256: str
     size: int
@@ -220,6 +230,7 @@ class FirmwareRelease:
         """Parse manifest.json; the SHA-256 value is compared in lower case."""
         return cls(
             version=data["version"],
+            variant=data["variant"],
             url=data["url"],
             sha256=data["sha256"].lower(),
             size=data["size"],

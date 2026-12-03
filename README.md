@@ -39,6 +39,8 @@ device, such as `ApiUnsupported` or `ProfileUnknown`.
 Firmware releases come from `manifest.json` of the latest release in
 [Gridyard/firmware](https://github.com/Gridyard/firmware): `fetch_release()` reads it,
 `fetch_image()` downloads the image and checks size and SHA-256 before it goes to a device.
+A release fits a device only if its `variant` equals the one the device reports in
+`DeviceInfo` and `State`; a device that reports no variant gets no release.
 
 To check a device from the command line, put the setup code in a file and run:
 
