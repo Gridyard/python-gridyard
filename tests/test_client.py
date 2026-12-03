@@ -103,6 +103,7 @@ async def test_device_info(gridyard_client: GridyardClient) -> None:
 
     assert info.device_id == "sm-0123456789ab"
     assert info.firmware == "v0.5.0"
+    assert info.variant == "smartmeter-8mb"
     assert info.mode == "local"
     assert info.catalog == "caf9acc67c01abf6"
     assert info.profile_count == 86
@@ -132,6 +133,15 @@ async def test_device_info_without_model_field(
     assert (await gridyard_client.device_info()).model is None
 
 
+async def test_device_info_without_variant(
+    gridyard_client: GridyardClient, device_info: dict[str, Any]
+) -> None:
+    """Test firmware that predates variants."""
+    del device_info["variant"]
+
+    assert (await gridyard_client.device_info()).variant is None
+
+
 async def test_state(gridyard_client: GridyardClient, device: FakeDevice) -> None:
     """Test state from the contract example."""
     device.endpoints["state"] = answer(load_fixture("state.response"))
@@ -141,6 +151,7 @@ async def test_state(gridyard_client: GridyardClient, device: FakeDevice) -> Non
     assert state.device_id == "sm-0123456789ab"
     assert state.boot_id == "0123456789abcdef"
     assert state.firmware == "v0.5.0"
+    assert state.variant == "smartmeter-8mb"
     assert state.mode == "local"
     assert state.axes["meter"].state == "valid"
     assert state.axes["mqtt"].state == "disconnected"
@@ -161,6 +172,17 @@ async def test_state(gridyard_client: GridyardClient, device: FakeDevice) -> Non
         Decimal(-150),
     )
     assert power_l1.unit == "W"
+
+
+async def test_state_without_variant(
+    gridyard_client: GridyardClient, device: FakeDevice
+) -> None:
+    """Test state of firmware that predates variants."""
+    response = load_fixture("state.response")
+    del response["state"]["variant"]
+    device.endpoints["state"] = answer(response)
+
+    assert (await gridyard_client.state()).variant is None
 
 
 async def test_state_ignores_unknown(

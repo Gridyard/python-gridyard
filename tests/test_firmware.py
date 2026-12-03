@@ -20,6 +20,7 @@ def manifest(server_url: str) -> dict[str, Any]:
     """Return a synthetic manifest.json for IMAGE on the test server."""
     return {
         "version": "v0.6.0",
+        "variant": "smartmeter-8mb",
         "url": f"{server_url}/image.bin",
         "sha256": hashlib.sha256(IMAGE).hexdigest().upper(),
         "size": len(IMAGE),
@@ -57,6 +58,7 @@ async def test_fetch_release(release_server: TestServer) -> None:
         )
 
     assert release.version == "v0.6.0"
+    assert release.variant == "smartmeter-8mb"
     assert release.size == len(IMAGE)
     assert release.sha256 == hashlib.sha256(IMAGE).hexdigest()
     assert release.min_api == 1
