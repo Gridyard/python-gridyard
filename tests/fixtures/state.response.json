@@ -90,6 +90,7 @@
     "boot_id": "0123456789abcdef",
     "uptime_ms": 86400123,
     "firmware": "v0.5.0",
+    "variant": "smartmeter-8mb",
     "profile": {
       "id": "sml-ebz-dd3",
       "rev": 1,
