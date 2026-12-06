@@ -18,6 +18,7 @@ from yarl import URL
 from .exceptions import (
     ApiUnsupported,
     CannotConnect,
+    FirmwareTooOld,
     GridyardError,
     InvalidAuth,
     SessionLost,
@@ -40,6 +41,10 @@ HEADERS = {
 
 class _TransportError(Exception):
     """A request got no valid response; the session is no longer usable."""
+
+
+class _EndpointMissing(_TransportError):
+    """HTTP 404: the firmware has no such endpoint."""
 
 
 class DeviceSession:
@@ -180,7 +185,14 @@ class DeviceSession:
         if self._security is None:
             msg = "no session"
             raise _TransportError(msg)
-        response = await self._post(endpoint, self._security.encrypt_data(data))
+        try:
+            response = await self._post(endpoint, self._security.encrypt_data(data))
+        except _EndpointMissing as err:
+            # The device did not decrypt the request, so the counters of both sides
+            # no longer match; the next request sets up a new session.
+            self._security = None
+            msg = f"{endpoint}: the firmware of the device lacks this endpoint"
+            raise FirmwareTooOld(msg) from err
         try:
             return self._security.decrypt_data(response)
         except InvalidTag as err:
@@ -202,6 +214,9 @@ class DeviceSession:
         except (aiohttp.ClientError, TimeoutError) as err:
             msg = f"{endpoint}: {type(err).__name__}: {err}"
             raise _TransportError(msg) from err
+        if status == HTTPStatus.NOT_FOUND:
+            msg = f"{endpoint}: HTTP {status}"
+            raise _EndpointMissing(msg)
         if status != HTTPStatus.OK:
             msg = f"{endpoint}: HTTP {status}"
             raise _TransportError(msg)

@@ -48,6 +48,113 @@ class Quality(StrEnum):
         return cls.UNKNOWN
 
 
+class DetectPhase(StrEnum):
+    """Step of a meter detection; UNKNOWN stands for a step unknown to this library."""
+
+    SIGNAL = "signal"
+    LISTEN = "listen"
+    QUERY = "query"
+    MATCH = "match"
+    VERIFY = "verify"
+    DONE = "done"
+    UNKNOWN = "unknown"
+
+    @classmethod
+    def _missing_(cls, _value: object) -> DetectPhase:
+        return cls.UNKNOWN
+
+
+class DetectResult(StrEnum):
+    """Result of a meter detection.
+
+    UNKNOWN is a result of the device: a signal came, but no profile fits. OTHER
+    stands for a result this library does not know.
+    """
+
+    FOUND = "found"
+    SAME = "same"
+    ENCRYPTED = "encrypted"
+    AMBIGUOUS = "ambiguous"
+    NO_SIGNAL = "no_signal"
+    UNKNOWN = "unknown"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+    OTHER = "other"
+
+    @classmethod
+    def _missing_(cls, _value: object) -> DetectResult:
+        return cls.OTHER
+
+
+class MeterHint(StrEnum):
+    """Hint about the meter; UNKNOWN stands for a hint unknown to this library."""
+
+    REPLACED_SUSPECTED = "replaced_suspected"
+    UNKNOWN = "unknown"
+
+    @classmethod
+    def _missing_(cls, _value: object) -> MeterHint:
+        return cls.UNKNOWN
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class DetectStatus:
+    """Progress and result of the latest meter detection since the device started.
+
+    result is None while the detection runs. profile_id is the result for FOUND and
+    SAME and the checked candidate during VERIFY. reduced: the profile reads power,
+    but the meter sends only meter readings until it is unlocked with its PIN.
+    candidates are the profiles to choose from for AMBIGUOUS.
+    """
+
+    phase: DetectPhase
+    signal: bool
+    result: DetectResult | None
+    profile_id: str | None
+    reduced: bool
+    candidates: tuple[str, ...]
+
+    @classmethod
+    def from_json(cls, data: dict[str, Any]) -> DetectStatus:
+        """Parse detect of state or detect-state."""
+        result = data.get("result")
+        return cls(
+            phase=DetectPhase(data["phase"]),
+            signal=data.get("signal", False),
+            result=None if result is None else DetectResult(result),
+            profile_id=data.get("profile"),
+            reduced=data.get("reduced", False),
+            candidates=tuple(data.get("candidates") or ()),
+        )
+
+
+def _detect_from_json(data: dict[str, Any]) -> DetectStatus | None:
+    """Parse the detect field; null and firmware without detection give None."""
+    detect = data.get("detect")
+    return None if detect is None else DetectStatus.from_json(detect)
+
+
+def _meter_hint_from_json(data: dict[str, Any]) -> MeterHint | None:
+    """Parse the meter_hint field; null and firmware without it give None."""
+    hint = data.get("meter_hint")
+    return None if hint is None else MeterHint(hint)
+
+
+@dataclass(frozen=True, slots=True)
+class DetectState:
+    """Response of detect-state: the detection fields of state."""
+
+    detect: DetectStatus | None
+    meter_hint: MeterHint | None
+
+    @classmethod
+    def from_json(cls, data: dict[str, Any]) -> DetectState:
+        """Parse a detect-state response."""
+        return cls(
+            detect=_detect_from_json(data), meter_hint=_meter_hint_from_json(data)
+        )
+
+
 @dataclass(frozen=True, slots=True)
 class DeviceInfo:
     """Response of device-info."""
@@ -184,21 +291,27 @@ class State:
     variant: str | None
     mode: str
     catalog: str
+    profile_id: str | None
     record: Record | None
     axes: dict[str, Axis]
     diag: dict[str, Any]
+    detect: DetectStatus | None
+    meter_hint: MeterHint | None
 
     @classmethod
     def from_json(cls, data: dict[str, Any]) -> State:
         """Parse a state response; without a live record, record is None.
 
         The device sends "record": null as long as it has no live record, for
-        example without profile or right after the start. Firmware that predates
-        variants sends no variant.
+        example without profile or right after the start. profile_id is the profile
+        the meter service runs with, None without one. Firmware that predates
+        variants sends no variant; firmware that predates meter detection sends
+        neither detect nor meter_hint.
         """
         live = data["record"]
         records = live["records"] if live is not None else []
         state = data["state"]
+        profile = state.get("profile")
         return cls(
             device_id=state["device_id"],
             boot_id=state["boot_id"],
@@ -207,9 +320,12 @@ class State:
             variant=state.get("variant") or None,
             mode=state["mode"],
             catalog=state["catalog"],
+            profile_id=None if profile is None else profile["id"],
             record=Record.from_json(records[0]) if records else None,
             axes={name: Axis.from_json(axis) for name, axis in state["axes"].items()},
             diag=state["diag"],
+            detect=_detect_from_json(state),
+            meter_hint=_meter_hint_from_json(state),
         )
 
 

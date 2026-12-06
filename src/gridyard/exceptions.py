@@ -20,6 +20,10 @@ class SessionLost(GridyardError):
     """The session broke during a request and the request was not completed."""
 
 
+class FirmwareTooOld(GridyardError):
+    """The firmware of the device predates the request; an update adds it."""
+
+
 class UpdateFellBack(GridyardError):
     """The device did not confirm the new firmware and runs the previous one again."""
 
@@ -65,6 +69,12 @@ class ProfileUnknown(DeviceError):
     code = "PROFILE_UNKNOWN"
 
 
+class ConfigConflict(DeviceError):
+    """An update, trial boot or certificate renewal runs; try again later."""
+
+    code = "CONFIG_CONFLICT"
+
+
 class StorageFailed(DeviceError):
     """The device could not store the value."""
 
@@ -95,6 +105,7 @@ DEVICE_ERRORS: dict[str, type[DeviceError]] = {
         ApiUnsupported,
         ConfigInvalid,
         ProfileUnknown,
+        ConfigConflict,
         StorageFailed,
         AuthFailed,
         UpdateRejected,

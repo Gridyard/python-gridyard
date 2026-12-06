@@ -52,6 +52,8 @@ class FakeDevice:
         self.endpoints: dict[str, Callable[[bytes], bytes]] = {
             "echo": lambda data: data
         }
+        # Endpoints of newer firmware: the HTTP server answers 404 without protocomm.
+        self.missing_endpoints: set[str] = set()
         self.applied: list[tuple[str, bytes]] = []
         self.last_raw_request = b""
         self.lost_responses = 0
@@ -79,6 +81,8 @@ class FakeDevice:
 
     async def _handle(self, request: web.Request) -> web.StreamResponse:
         endpoint = request.match_info["endpoint"]
+        if endpoint in self.missing_endpoints:
+            return web.Response(status=404, text="Nothing matches the given URI")
         new_session = request.headers.get("Cookie") != f"session={self.session_id}"
         if new_session:
             self._open_session()

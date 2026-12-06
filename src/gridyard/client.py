@@ -12,13 +12,23 @@ import aiohttp
 from .exceptions import (
     ApiUnsupported,
     CannotConnect,
+    FirmwareTooOld,
     GridyardError,
+    ProfileUnknown,
     SessionLost,
     UpdateFellBack,
     device_error,
     invalid_response,
 )
-from .models import Catalog, DeviceInfo, Profile, State
+from .models import (
+    Catalog,
+    DetectResult,
+    DetectState,
+    DetectStatus,
+    DeviceInfo,
+    Profile,
+    State,
+)
 from .session import REQUEST_TIMEOUT_S, DeviceSession
 
 API = 1
@@ -31,6 +41,12 @@ UPLOAD_BLOCK_SIZE = 16384
 UPLOAD_TIMEOUT_S = 300.0
 # After the upload: restart, trial boot (60 s) and confirmation, at most 3 min.
 UPDATE_CONFIRM_TIMEOUT_S = 180.0
+# profile with this value removes the stored profile; it is never a profile ID.
+REMOVE_PROFILE = "-"
+# A detection runs at most 180 s on the device; the client polls state every 3 s
+# and gives up after 200 s.
+DETECT_POLL_INTERVAL_S = 3.0
+DETECT_TIMEOUT_S = 200.0
 # A catalog that changes while it is read is read again from the start.
 CATALOG_ATTEMPTS = 3
 
@@ -83,6 +99,75 @@ class GridyardClient:
         if info.profile_id != profile_id:
             msg = f"profile: device restarted with {info.profile_id}, not {profile_id}"
             raise GridyardError(msg)
+
+    async def remove_profile(self) -> None:
+        """Remove the meter profile; return once the device runs without one.
+
+        A device without profile answers without a restart. Firmware that predates
+        removal answers PROFILE_UNKNOWN, which raises FirmwareTooOld.
+        """
+        has_profile = (await self.device_info()).profile_id is not None
+        try:
+            if not has_profile:
+                await self._text("profile", REMOVE_PROFILE)
+                return
+            info = await self._send_and_wait_for_restart("profile", REMOVE_PROFILE)
+        except ProfileUnknown as err:
+            msg = "profile: the firmware of the device cannot remove the profile"
+            raise FirmwareTooOld(msg) from err
+        if info.profile_id is not None:
+            msg = f"profile: device restarted with {info.profile_id}, not without one"
+            raise GridyardError(msg)
+
+    async def detect(self) -> None:
+        """Start a meter detection; OK also while one runs.
+
+        CONFIG_CONFLICT (an update, trial boot or certificate renewal runs) raises
+        ConfigConflict; firmware that predates detection raises FirmwareTooOld.
+        Selecting a profile, also removing it, cancels a running detection.
+        """
+        await self._text("detect", "start", idempotent=True)
+
+    async def detect_state(self) -> DetectState:
+        """Read the detection state without the rest of state (detect-state)."""
+        response = await self._json("detect-state", {})
+        with invalid_response("detect-state"):
+            return DetectState.from_json(response)
+
+    async def wait_for_detect(
+        self, on_progress: Callable[[DetectStatus | None], None] | None = None
+    ) -> DetectStatus:
+        """Poll state after detect() until the detection has a result; return it.
+
+        on_progress gets every status read, None before the device reports one.
+        After FOUND the device stores the profile and restarts; the result comes
+        back once the device runs again, with FOUND still in state. A restart
+        without that result means the detection was lost.
+        """
+        boot_id = (await self.state()).boot_id
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + DETECT_TIMEOUT_S
+        while loop.time() < deadline:
+            await asyncio.sleep(DETECT_POLL_INTERVAL_S)
+            try:
+                state = await self.state()
+            except CannotConnect, SessionLost:
+                continue
+            status = state.detect
+            restarted = state.boot_id != boot_id
+            if on_progress is not None:
+                on_progress(status)
+            if status is not None and status.result is DetectResult.FOUND:
+                if restarted:
+                    return status
+                continue
+            if restarted:
+                msg = "detect: device restarted without a result"
+                raise GridyardError(msg)
+            if status is not None and status.result is not None:
+                return status
+        msg = f"detect: no result within {DETECT_TIMEOUT_S} s"
+        raise GridyardError(msg)
 
     async def set_meter_key(self, key: str) -> None:
         """Set the meter key (32 hex characters); return once the device restarted."""
@@ -195,9 +280,13 @@ class GridyardClient:
         raw = await self._session.request(endpoint, body, idempotent=idempotent)
         return _json_response(endpoint, raw)
 
-    async def _text(self, endpoint: str, value: str) -> None:
+    async def _text(
+        self, endpoint: str, value: str, *, idempotent: bool = False
+    ) -> None:
         """Send a value to a text endpoint, which answers OK or an error code."""
-        raw = await self._session.request(endpoint, value.encode(), idempotent=False)
+        raw = await self._session.request(
+            endpoint, value.encode(), idempotent=idempotent
+        )
         answer = raw.decode(errors="replace").strip()
         if answer != "OK":
             raise device_error(endpoint, answer)
