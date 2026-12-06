@@ -8,6 +8,7 @@ import pytest
 from gridyard import (
     CannotConnect,
     DeviceSession,
+    FirmwareTooOld,
     GridyardError,
     InvalidAuth,
     SessionLost,
@@ -141,3 +142,20 @@ async def test_malformed_proto_ver(
 
     with pytest.raises(GridyardError, match="proto-ver"):
         await make_session().connect()
+
+
+async def test_missing_endpoint(
+    device: FakeDevice, make_session: Callable[..., DeviceSession]
+) -> None:
+    """Test HTTP 404 means older firmware and the next request gets a new session."""
+    device.missing_endpoints.add("detect")
+    session = make_session()
+    await session.connect()
+    first_session = device.session_id
+
+    with pytest.raises(FirmwareTooOld, match="detect"):
+        await session.request("detect", b"start", idempotent=False)
+
+    assert await session.request("echo", DATA) == DATA
+    assert device.session_id != first_session
+    assert device.applied == [("echo", DATA)]

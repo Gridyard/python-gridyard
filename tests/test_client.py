@@ -12,11 +12,19 @@ from aiohttp.test_utils import TestServer
 from gridyard import (
     ApiUnsupported,
     AuthFailed,
+    ConfigConflict,
+    DetectPhase,
+    DetectResult,
+    DetectStatus,
     DeviceError,
+    FirmwareTooOld,
     GridyardClient,
     GridyardError,
+    MeterHint,
     ProfileUnknown,
     Quality,
+    SessionLost,
+    StorageFailed,
     UpdateFailed,
     UpdateFellBack,
     UpdateRejected,
@@ -25,7 +33,7 @@ from gridyard import (
 )
 
 from .conftest import SETUP_CODE, TIMEOUT_S, load_fixture
-from .device import FakeDevice
+from .device import DeviceFailureError, FakeDevice
 
 
 def answer(response: dict[str, Any]) -> Callable[[bytes], bytes]:
@@ -688,3 +696,451 @@ async def test_update_wrong_token(
         await gridyard_client.update(NEW_FIRMWARE, IMAGE)
 
     assert update_device.received_image == b""
+
+
+RUNNING: dict[str, Any] = {
+    "phase": "listen",
+    "signal": True,
+    "result": None,
+    "profile": None,
+    "reduced": False,
+    "candidates": [],
+}
+
+
+def detect_json(**changes: Any) -> dict[str, Any]:
+    """Return detect as the device sends it, running unless changes say otherwise."""
+    return {**RUNNING, **changes}
+
+
+async def test_state_without_detection(
+    gridyard_client: GridyardClient, device: FakeDevice
+) -> None:
+    """Test state of firmware that predates meter detection."""
+    device.endpoints["state"] = answer(load_fixture("state.response"))
+
+    state = await gridyard_client.state()
+
+    assert state.profile_id == "sml-ebz-dd3"
+    assert state.detect is None
+    assert state.meter_hint is None
+
+
+async def test_state_without_profile(
+    gridyard_client: GridyardClient, device_state: dict[str, Any]
+) -> None:
+    """Test "profile": null in state, as after removing the profile."""
+    device_state["state"]["profile"] = None
+    device_state["record"] = None
+
+    state = await gridyard_client.state()
+
+    assert state.profile_id is None
+    assert state.record is None
+
+
+def status(**changes: Any) -> DetectStatus:
+    """Return the parsed form of RUNNING with changes."""
+    fields: dict[str, Any] = {
+        "phase": DetectPhase.LISTEN,
+        "signal": True,
+        "result": None,
+        "profile_id": None,
+        "reduced": False,
+        "candidates": (),
+    }
+    return DetectStatus(**{**fields, **changes})
+
+
+@pytest.mark.parametrize(
+    ("detect", "expected"),
+    [
+        (None, None),
+        (RUNNING, status()),
+        (
+            detect_json(phase="verify", profile="sml-ebz-dd3"),
+            status(phase=DetectPhase.VERIFY, profile_id="sml-ebz-dd3"),
+        ),
+        (
+            detect_json(
+                phase="done", result="found", profile="sml-ebz-dd3", reduced=True
+            ),
+            status(
+                phase=DetectPhase.DONE,
+                result=DetectResult.FOUND,
+                profile_id="sml-ebz-dd3",
+                reduced=True,
+            ),
+        ),
+        (
+            detect_json(
+                phase="done",
+                result="ambiguous",
+                candidates=["sml-ebz-dd3", "iec-apator-12ec3"],
+            ),
+            status(
+                phase=DetectPhase.DONE,
+                result=DetectResult.AMBIGUOUS,
+                candidates=("sml-ebz-dd3", "iec-apator-12ec3"),
+            ),
+        ),
+        (
+            {"phase": "done", "result": "no_signal"},
+            status(phase=DetectPhase.DONE, signal=False, result=DetectResult.NO_SIGNAL),
+        ),
+        (
+            detect_json(phase="something_new", result="something_new", extra=1),
+            status(phase=DetectPhase.UNKNOWN, result=DetectResult.OTHER),
+        ),
+    ],
+    ids=["null", "running", "verify", "found-reduced", "ambiguous", "minimal", "new"],
+)
+async def test_state_detect(
+    gridyard_client: GridyardClient,
+    device_state: dict[str, Any],
+    detect: dict[str, Any] | None,
+    expected: DetectStatus | None,
+) -> None:
+    """Test detect in state, also with missing optional fields and unknown values."""
+    device_state["state"]["detect"] = detect
+    device_state["state"]["meter_hint"] = None
+
+    state = await gridyard_client.state()
+
+    assert state.detect == expected
+    assert state.meter_hint is None
+
+
+@pytest.mark.parametrize(
+    ("hint", "expected"),
+    [
+        (None, None),
+        ("replaced_suspected", MeterHint.REPLACED_SUSPECTED),
+        ("something_new", MeterHint.UNKNOWN),
+    ],
+)
+async def test_state_meter_hint(
+    gridyard_client: GridyardClient,
+    device_state: dict[str, Any],
+    hint: str | None,
+    expected: MeterHint | None,
+) -> None:
+    """Test meter_hint in state, also a hint this library does not know."""
+    device_state["state"]["detect"] = None
+    device_state["state"]["meter_hint"] = hint
+
+    assert (await gridyard_client.state()).meter_hint is expected
+
+
+async def test_state_detect_without_phase(
+    gridyard_client: GridyardClient, device_state: dict[str, Any]
+) -> None:
+    """Test detect without its required phase stays an error."""
+    device_state["state"]["detect"] = {"result": "found"}
+
+    with pytest.raises(GridyardError, match="unexpected response"):
+        await gridyard_client.state()
+
+
+async def test_detect_state(
+    gridyard_client: GridyardClient, device: FakeDevice
+) -> None:
+    """Test detect-state carries detect and meter_hint as in state."""
+    device.endpoints["detect-state"] = answer(
+        {
+            "api": 1,
+            "detect": detect_json(phase="done", result="same", profile="sml-ebz-dd3"),
+            "meter_hint": "replaced_suspected",
+        }
+    )
+
+    detect_state = await gridyard_client.detect_state()
+
+    assert detect_state.detect is not None
+    assert detect_state.detect.result is DetectResult.SAME
+    assert detect_state.detect.profile_id == "sml-ebz-dd3"
+    assert detect_state.meter_hint is MeterHint.REPLACED_SUSPECTED
+    assert device.applied == [("detect-state", b'{"api":1}')]
+
+
+async def test_detect_state_nothing_yet(
+    gridyard_client: GridyardClient, device: FakeDevice
+) -> None:
+    """Test detect-state before any detection since the start."""
+    device.endpoints["detect-state"] = answer(
+        {"api": 1, "detect": None, "meter_hint": None}
+    )
+
+    detect_state = await gridyard_client.detect_state()
+
+    assert detect_state.detect is None
+    assert detect_state.meter_hint is None
+
+
+@pytest.mark.parametrize("endpoint", ["detect", "detect-state"])
+async def test_detection_firmware_too_old(
+    gridyard_client: GridyardClient, device: FakeDevice, endpoint: str
+) -> None:
+    """Test firmware without detection answers HTTP 404: FirmwareTooOld."""
+    device.missing_endpoints.add(endpoint)
+    calls = {
+        "detect": gridyard_client.detect,
+        "detect-state": gridyard_client.detect_state,
+    }
+
+    with pytest.raises(FirmwareTooOld):
+        await calls[endpoint]()
+
+
+async def test_detect(gridyard_client: GridyardClient, device: FakeDevice) -> None:
+    """Test detect sends a request that is not empty and accepts OK."""
+    device.endpoints["detect"] = lambda _data: b"OK"
+
+    await gridyard_client.detect()
+
+    assert device.applied == [("detect", b"start")]
+
+
+async def test_detect_conflict(
+    gridyard_client: GridyardClient, device: FakeDevice
+) -> None:
+    """Test CONFIG_CONFLICT while an update or certificate renewal runs."""
+    device.endpoints["detect"] = lambda _data: b"CONFIG_CONFLICT"
+
+    with pytest.raises(ConfigConflict):
+        await gridyard_client.detect()
+
+
+async def test_detect_lost_response(
+    gridyard_client: GridyardClient, device: FakeDevice
+) -> None:
+    """Test detect is sent again after a lost answer; a running one answers OK."""
+
+    def detect(_data: bytes) -> bytes:
+        if sent(device, "detect") == 1:
+            device.lost_responses = 1
+        return b"OK"
+
+    device.endpoints["detect"] = detect
+
+    await gridyard_client.detect()
+
+    assert sent(device, "detect") == 2
+
+
+@pytest.fixture
+def fast_detect(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Poll state every 10 ms for at most 0.5 s during a detection."""
+    monkeypatch.setattr(client, "DETECT_POLL_INTERVAL_S", 0.01)
+    monkeypatch.setattr(client, "DETECT_TIMEOUT_S", 0.5)
+
+
+def serve_detect_steps(
+    device: FakeDevice, device_state: dict[str, Any], steps: list[Any]
+) -> None:
+    """Serve state with detect taken from steps, one per request; the last stays.
+
+    A step is a detect dict, None, "restart" (new boot_id, then the next step) or
+    "offline" (the device closes the connection).
+    """
+    state_endpoint = device.endpoints["state"]
+    remaining = list(steps)
+
+    def state(data: bytes) -> bytes:
+        step = remaining.pop(0) if len(remaining) > 1 else remaining[0]
+        if step == "offline":
+            raise DeviceFailureError
+        if step == "restart":
+            device_state["state"]["boot_id"] = NEW_BOOT_ID
+            step = remaining.pop(0) if len(remaining) > 1 else remaining[0]
+        device_state["state"]["detect"] = step
+        return state_endpoint(data)
+
+    device.endpoints["state"] = state
+
+
+# The request and its repeat on a new session fail: SessionLost during polling.
+OFFLINE = ["offline", "offline"]
+
+
+@pytest.mark.usefixtures("fast_detect")
+@pytest.mark.parametrize(
+    "result", ["same", "encrypted", "no_signal", "unknown", "failed", "cancelled"]
+)
+async def test_wait_for_detect_without_restart(
+    gridyard_client: GridyardClient,
+    device: FakeDevice,
+    device_state: dict[str, Any],
+    result: str,
+) -> None:
+    """Test results without a new profile come back without a restart."""
+    done = detect_json(phase="done", result=result)
+    serve_detect_steps(
+        device, device_state, [None, None, detect_json(phase="signal"), RUNNING, done]
+    )
+    progress: list[DetectStatus | None] = []
+
+    status = await gridyard_client.wait_for_detect(progress.append)
+
+    assert status.result is DetectResult(result)
+    assert progress[0] is None
+    assert progress[1] is not None
+    assert progress[1].phase is DetectPhase.SIGNAL
+    assert progress[-1] == status
+
+
+@pytest.mark.usefixtures("fast_detect")
+async def test_wait_for_detect_found_waits_for_restart(
+    gridyard_client: GridyardClient,
+    device: FakeDevice,
+    device_state: dict[str, Any],
+) -> None:
+    """Test FOUND before the restart waits until the device runs again."""
+    found = detect_json(phase="done", result="found", profile="iec-apator-12ec3")
+    serve_detect_steps(
+        device, device_state, [None, RUNNING, found, *OFFLINE, "restart", found]
+    )
+
+    status = await gridyard_client.wait_for_detect()
+
+    assert status.result is DetectResult.FOUND
+    assert status.profile_id == "iec-apator-12ec3"
+    assert device_state["state"]["boot_id"] == NEW_BOOT_ID
+
+
+@pytest.mark.usefixtures("fast_detect")
+async def test_wait_for_detect_found_after_restart(
+    gridyard_client: GridyardClient,
+    device: FakeDevice,
+    device_state: dict[str, Any],
+) -> None:
+    """Test FOUND seen only after the restart."""
+    found = detect_json(phase="done", result="found", profile="iec-apator-12ec3")
+    serve_detect_steps(device, device_state, [None, RUNNING, "restart", found])
+
+    status = await gridyard_client.wait_for_detect()
+
+    assert status.result is DetectResult.FOUND
+
+
+@pytest.mark.usefixtures("fast_detect")
+async def test_wait_for_detect_restart_without_result(
+    gridyard_client: GridyardClient,
+    device: FakeDevice,
+    device_state: dict[str, Any],
+) -> None:
+    """Test a restart that lost the detection ends with an error."""
+    serve_detect_steps(device, device_state, [None, RUNNING, "restart", None])
+
+    with pytest.raises(GridyardError, match="restarted without a result"):
+        await gridyard_client.wait_for_detect()
+
+
+@pytest.mark.usefixtures("fast_detect")
+async def test_wait_for_detect_timeout(
+    gridyard_client: GridyardClient,
+    device: FakeDevice,
+    device_state: dict[str, Any],
+) -> None:
+    """Test a detection without result ends after the time limit."""
+    serve_detect_steps(device, device_state, [RUNNING])
+
+    with pytest.raises(GridyardError, match="no result within"):
+        await gridyard_client.wait_for_detect()
+
+
+@pytest.mark.usefixtures("fast_detect")
+async def test_wait_for_detect_offline_at_start(
+    gridyard_client: GridyardClient,
+    device: FakeDevice,
+    device_state: dict[str, Any],
+) -> None:
+    """Test an unreachable device before polling is an error for the caller."""
+    serve_detect_steps(device, device_state, OFFLINE)
+
+    with pytest.raises(SessionLost):
+        await gridyard_client.wait_for_detect()
+
+
+@pytest.mark.usefixtures("fast_restart", "device_state")
+async def test_remove_profile(
+    gridyard_client: GridyardClient,
+    device: FakeDevice,
+    device_info: dict[str, Any],
+    device_state: dict[str, Any],
+) -> None:
+    """Test remove_profile sends "-" and returns after the restart without profile."""
+
+    def profile(_data: bytes) -> bytes:
+        device_info["profile"] = ""
+        device_info["model"] = ""
+        restart(device, device_state)
+        return b"OK"
+
+    device.endpoints["profile"] = profile
+
+    await gridyard_client.remove_profile()
+
+    assert ("profile", b"-") in device.applied
+    assert (await gridyard_client.device_info()).profile_id is None
+
+
+@pytest.mark.usefixtures("fast_restart", "device_state")
+async def test_remove_profile_without_profile(
+    gridyard_client: GridyardClient,
+    device: FakeDevice,
+    device_info: dict[str, Any],
+) -> None:
+    """Test a device without profile answers OK and does not restart."""
+    device_info["profile"] = ""
+    device.endpoints["profile"] = lambda _data: b"OK"
+
+    await gridyard_client.remove_profile()
+
+    assert sent(device, "profile") == 1
+    assert sent(device, "state") == 0
+
+
+@pytest.mark.usefixtures("fast_restart", "device_state")
+@pytest.mark.parametrize("profile", ["sml-ebz-dd3", ""], ids=["profile", "none"])
+async def test_remove_profile_firmware_too_old(
+    gridyard_client: GridyardClient,
+    device: FakeDevice,
+    device_info: dict[str, Any],
+    profile: str,
+) -> None:
+    """Test PROFILE_UNKNOWN on "-" means firmware that cannot remove profiles."""
+    device_info["profile"] = profile
+    device.endpoints["profile"] = lambda _data: b"PROFILE_UNKNOWN"
+
+    with pytest.raises(FirmwareTooOld):
+        await gridyard_client.remove_profile()
+
+
+@pytest.mark.usefixtures("fast_restart", "device_info", "device_state")
+async def test_remove_profile_storage_failed(
+    gridyard_client: GridyardClient, device: FakeDevice
+) -> None:
+    """Test STORAGE_FAILED stays its own error."""
+    device.endpoints["profile"] = lambda _data: b"STORAGE_FAILED"
+
+    with pytest.raises(StorageFailed):
+        await gridyard_client.remove_profile()
+
+
+@pytest.mark.usefixtures("fast_restart", "device_info")
+async def test_remove_profile_restarted_with_profile(
+    gridyard_client: GridyardClient,
+    device: FakeDevice,
+    device_state: dict[str, Any],
+) -> None:
+    """Test an error when the device restarts with its profile."""
+
+    def profile(_data: bytes) -> bytes:
+        restart(device, device_state)
+        return b"OK"
+
+    device.endpoints["profile"] = profile
+
+    with pytest.raises(GridyardError, match="restarted with sml-ebz-dd3"):
+        await gridyard_client.remove_profile()
