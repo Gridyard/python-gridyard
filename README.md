@@ -8,16 +8,26 @@ Async Python client for the local API of gridyard devices. Home Assistant uses i
 ## Usage
 
 ```python
+import asyncio
+
 import aiohttp
 
 from gridyard import GridyardClient
 
-async with aiohttp.ClientSession(cookie_jar=aiohttp.DummyCookieJar()) as websession:
-    client = GridyardClient(websession, "192.0.2.10", setup_code)
-    info = await client.device_info()
-    state = await client.state()
-    for value in state.record.values:
-        print(value.quantity, value.tariff, value.phase, value.value, value.unit)
+
+async def main(setup_code: str) -> None:
+    async with aiohttp.ClientSession(cookie_jar=aiohttp.DummyCookieJar()) as websession:
+        client = GridyardClient(websession, "192.0.2.10", setup_code)
+        info = await client.device_info()
+        print(info.device_id, info.firmware, info.profile_id)
+        state = await client.state()
+        # record is None without a meter profile and right after a start
+        if state.record is not None:
+            for v in state.record.values:
+                print(v.quantity, v.tariff, v.phase, v.value, v.unit)
+
+
+asyncio.run(main(input("Setup code: ")))
 ```
 
 | Method | Endpoint | Result |
@@ -60,22 +70,59 @@ gridyard-check --host 192.0.2.10 --code-file setup-code.txt
 
 ## Development
 
-Requires Python 3.14 and pip 25.1 or later.
+For maintainers. The Home Assistant integration [Gridyard/home-assistant](https://github.com/Gridyard/home-assistant)
+pins this library; protocol and device logic belong here, not there.
+
+### Set up, lint and test
+
+**Where:** a clone of this repository. **Needs:** Python 3.14 and pip 25.1 or later (for `--group`).
 
 ```sh
 python3.14 -m venv .venv
-.venv/bin/pip install --group dev -e .
-.venv/bin/ruff check
-.venv/bin/ruff format --check
-.venv/bin/pytest
+.venv/bin/pip install --group dev -e .   # dev tools from [dependency-groups], the package editable
+.venv/bin/ruff check                     # lint; rules in pyproject.toml
+.venv/bin/ruff format --check            # formatting; `ruff format` fixes it
+.venv/bin/pytest                         # all tests in tests/
+.venv/bin/python -m build && .venv/bin/twine check --strict dist/*   # sdist and wheel in dist/
 ```
 
-## Releases
+Success: every command ends without errors; `dist/` holds `gridyard-<version>.tar.gz` and a `.whl`. CI
+([ci.yml](.github/workflows/ci.yml)) runs the same three jobs (ruff, pytest, build) on every push and pull request.
 
-`.github/workflows/release.yml` publishes with PyPI Trusted Publishing, without tokens: every push to TestPyPI,
-a tag `v*` also to PyPI.
+- The tests need no device: `tests/device.py` (`FakeDevice`) plays the device side of Security 2 as an aiohttp server
+  on 127.0.0.1, and the tests answer with the examples of the local API contract in `tests/fixtures/` (synthetic
+  values; source in its README).
+- Code copied from Espressif (`srp6a.py`, `security2.py`, `proto/*_pb2.py`) is listed in [NOTICE](NOTICE) and excluded
+  from ruff; keep it close to its source.
+- Dependency lower bounds are the pins of Home Assistant 2026.10.4 (comment in `pyproject.toml`), so the library
+  installs next to it; raise them only together with the minimum Home Assistant version of the integration.
 
-Code copied from Espressif is listed in [NOTICE](NOTICE).
+### Test with a device
+
+`gridyard-check` (see [Usage](#usage)) opens a session and prints its duration (`session: <s> s`), then the time and
+JSON of each endpoint. Default endpoints are `device-info` and `state`; `--endpoint <name>` (repeatable) reads others,
+`--port` sets a port other than 80. In the setup window the device has no `state`. Keep the setup code file outside
+the repository.
+
+### Release
+
+[release.yml](.github/workflows/release.yml) publishes with PyPI Trusted Publishing, without tokens: every push builds
+and publishes to TestPyPI (a version already there is skipped); a tag `v*` also publishes to PyPI after TestPyPI.
+
+1. Raise `version` in `pyproject.toml` on a `stage/<task>` branch, open a pull request to `main`, merge after CI.
+   The first push of a new version already publishes it to TestPyPI; later pushes with the same version are skipped
+   there.
+2. Tag the merged commit and push the tag:
+   ```sh
+   git fetch origin
+   git tag v<version> origin/main
+   git push origin v<version>
+   ```
+   Success: the *Release* run of the tag passes `dist`, `publish-testpypi` and `publish-pypi`;
+   `https://pypi.org/p/gridyard` lists the version. The workflow does not compare tag and `version`; PyPI gets the
+   `version` from `pyproject.toml`.
+3. Pin the new version in the integration (`manifest.json` and `requirements_test.txt`, see its
+   [release steps](https://github.com/Gridyard/home-assistant#release)).
 
 ## License
 
