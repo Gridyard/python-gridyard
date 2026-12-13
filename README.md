@@ -21,9 +21,10 @@ async def main(setup_code: str) -> None:
         info = await client.device_info()
         print(info.device_id, info.firmware, info.profile_id)
         state = await client.state()
-        if state.record is not None:  # None without a meter profile and right after a start
-            for value in state.record.values:
-                print(value.quantity, value.tariff, value.phase, value.value, value.unit)
+        # record is None without a meter profile and right after a start
+        if state.record is not None:
+            for v in state.record.values:
+                print(v.quantity, v.tariff, v.phase, v.value, v.unit)
 
 
 asyncio.run(main(input("Setup code: ")))
