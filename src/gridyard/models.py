@@ -167,13 +167,16 @@ class DeviceInfo:
     profile_count: int
     profile_id: str | None
     model: str | None
+    wifi_ssid: str | None
 
     @classmethod
     def from_json(cls, data: dict[str, Any]) -> DeviceInfo:
         """Parse a device-info response; an empty profile or model becomes None.
 
         variant identifies the hardware an image runs on; firmware that predates it
-        sends none.
+        sends none. wifi_ssid is the name of the stored Wi-Fi, None without one and
+        from firmware that predates it; the device sends bytes that are not valid
+        UTF-8 and control characters as U+FFFD.
         """
         return cls(
             device_id=data["device_id"],
@@ -184,6 +187,7 @@ class DeviceInfo:
             profile_count=data["profile_count"],
             profile_id=data["profile"] or None,
             model=data.get("model") or None,
+            wifi_ssid=data.get("wifi_ssid") or None,
         )
 
 

@@ -61,6 +61,9 @@ meter that sends no `power` it is derived, in this order:
 A sum needs all its values in one unit; a missing value or phase gives `None`. `power_import` alone gives `None`: it
 stays 0 W while the household feeds in.
 
+`DeviceInfo.wifi_ssid` is the name of the Wi-Fi stored on the device, `None` without one and from firmware that
+predates it. Bytes that are not valid UTF-8 and control characters arrive as U+FFFD. The library does not log it.
+
 `State` carries the latest detection as `detect` (`None` before the first one since the
 start) and `meter_hint`, which is `REPLACED_SUSPECTED` when the device suspects a new
 meter. Values this library does not know become `DetectPhase.UNKNOWN`,
