@@ -119,6 +119,7 @@ async def test_device_info(gridyard_client: GridyardClient) -> None:
     assert info.profile_count == 86
     assert info.profile_id == "sml-ebz-dd3"
     assert info.model == "eBZ DD3"
+    assert info.wifi_ssid == "Heimnetz"
 
 
 async def test_device_info_without_profile(
@@ -150,6 +151,32 @@ async def test_device_info_without_variant(
     del device_info["variant"]
 
     assert (await gridyard_client.device_info()).variant is None
+
+
+@pytest.mark.parametrize(
+    ("wifi_ssid", "expected"),
+    [(None, None), ("Caf\ufffd \ufffd", "Caf\ufffd \ufffd")],
+    ids=["none-stored", "replacement-character"],
+)
+async def test_device_info_wifi_ssid(
+    gridyard_client: GridyardClient,
+    device_info: dict[str, Any],
+    wifi_ssid: str | None,
+    expected: str | None,
+) -> None:
+    """Test null without a stored Wi-Fi; U+FFFD from the device stays as it is."""
+    device_info["wifi_ssid"] = wifi_ssid
+
+    assert (await gridyard_client.device_info()).wifi_ssid == expected
+
+
+async def test_device_info_without_wifi_ssid(
+    gridyard_client: GridyardClient, device_info: dict[str, Any]
+) -> None:
+    """Test firmware that predates wifi_ssid."""
+    del device_info["wifi_ssid"]
+
+    assert (await gridyard_client.device_info()).wifi_ssid is None
 
 
 async def test_state(gridyard_client: GridyardClient, device: FakeDevice) -> None:

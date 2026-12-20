@@ -1,6 +1,6 @@
 # Test data
 
-Examples from the gridyard local API contract, version `api` 1 (planning repository, commit `dbbcb60`,
+Examples from the gridyard local API contract, version `api` 1 (planning repository, commit `107fdef`,
 `homeassistant/lokale-api/`), unchanged. Values are synthetic.
 
 | File | Endpoint |
