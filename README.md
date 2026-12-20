@@ -51,6 +51,16 @@ after a failed one. It sends the session cookie itself, so the `ClientSession` m
 predates, and `DeviceError` with one subclass per error code of the device, such as
 `ApiUnsupported` or `ConfigConflict`.
 
+`Record.power` is the total power in W, positive for import, as a `Value` of `power` without tariff and phase. For a
+meter that sends no `power` it is derived, in this order:
+
+1. `power_import` minus `power_export`, if the meter sends both;
+2. the sum of `power` on L1 to L3;
+3. the sum of `power_import` on L1 to L3 minus that of `power_export`.
+
+A sum needs all its values in one unit; a missing value or phase gives `None`. `power_import` alone gives `None`: it
+stays 0 W while the household feeds in.
+
 `State` carries the latest detection as `detect` (`None` before the first one since the
 start) and `meter_hint`, which is `REPLACED_SUSPECTED` when the device suspects a new
 meter. Values this library does not know become `DetectPhase.UNKNOWN`,

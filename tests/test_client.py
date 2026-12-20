@@ -23,6 +23,7 @@ from gridyard import (
     MeterHint,
     ProfileUnknown,
     Quality,
+    Record,
     SessionLost,
     StorageFailed,
     UpdateFailed,
@@ -30,6 +31,7 @@ from gridyard import (
     UpdateRejected,
     Value,
     client,
+    models,
 )
 
 from .conftest import SETUP_CODE, TIMEOUT_S, load_fixture
@@ -251,6 +253,94 @@ def test_value_is_exact() -> None:
     assert value.value == Decimal("123456789012345.678")
     assert str(value.value) == "123456789012345.678"
     assert float(value.value) != value.value
+
+
+def record(*values: tuple[str, int, str]) -> Record:
+    """Return a valid record with (quantity, phase, value) without tariff."""
+    return Record(
+        quality=Quality.VALID,
+        age_ms=0,
+        profile_id="synthetic",
+        values=tuple(Value(q, 0, p, Decimal(m)) for q, p, m in values),
+    )
+
+
+@pytest.mark.parametrize(
+    ("values", "power"),
+    [
+        # The meter sends power; it wins over phases and import and export.
+        (
+            [("power", 0, "-300"), ("power", 1, "100"), ("power_export", 0, "300")],
+            "-300",
+        ),
+        # Import minus export, positive for import.
+        ([("power_import", 0, "412.5"), ("power_export", 0, "0")], "412.5"),
+        ([("power_import", 0, "0"), ("power_export", 0, "850")], "-850"),
+        # Sum of L1 to L3, with a sign per phase and exact decimals.
+        ([("power", 1, "160.5"), ("power", 2, "-240"), ("power", 3, "82.25")], "2.75"),
+        # Sum of the phases of import minus that of export.
+        (
+            [("power_import", p, "100") for p in (1, 2, 3)]
+            + [("power_export", p, "50") for p in (1, 2, 3)],
+            "150",
+        ),
+    ],
+    ids=["power", "import", "export", "phases", "phases-import-export"],
+)
+def test_power(values: list[tuple[str, int, str]], power: str) -> None:
+    """Test the total power from what the meter sends."""
+    total = record(*values).power
+
+    assert total == Value("power", 0, 0, Decimal(power))
+    assert total.unit == "W"
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        [],
+        [("power", 1, "160"), ("power", 2, "240")],
+        [("power_import", 0, "300")],
+        [("power_export", 0, "300")],
+        [("power_import", p, "100") for p in (1, 2, 3)] + [("power_export", 1, "50")],
+        [("energy_import", 0, "1000"), ("voltage", 1, "230")],
+    ],
+    ids=[
+        "empty",
+        "missing-phase",
+        "import-only",
+        "export-only",
+        "export-phase",
+        "other",
+    ],
+)
+def test_no_power(values: list[tuple[str, int, str]]) -> None:
+    """Test no total without a complete set of values."""
+    assert record(*values).power is None
+
+
+def test_power_tariff_ignored() -> None:
+    """Test values of a tariff do not count as the total."""
+    tariff = Value("power", 1, 0, Decimal(100))
+
+    assert Record(Quality.VALID, 0, "synthetic", (tariff,)).power is None
+
+
+def test_power_different_units(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test values of different units give no total.
+
+    The contract gives every power quantity in W; the check holds if that changes.
+    """
+    monkeypatch.setitem(models.UNITS, "power_export", "kW")
+
+    assert record(("power_import", 0, "300"), ("power_export", 0, "1")).power is None
+
+
+def test_power_from_contract_example() -> None:
+    """Test the contract example, whose meter sends power."""
+    data = load_fixture("state.response")["record"]["records"][0]
+
+    assert Record.from_json(data).power == Value("power", 0, 0, Decimal("-432.1"))
 
 
 async def test_profiles_reads_all_pages(
