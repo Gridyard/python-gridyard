@@ -243,6 +243,35 @@ class Value:
         )
 
 
+def _find(values: tuple[Value, ...], quantity: str, phase: int = 0) -> Value | None:
+    """Return the value of quantity without tariff, for one phase or the total."""
+    for value in values:
+        if value.quantity == quantity and value.tariff == 0 and value.phase == phase:
+            return value
+    return None
+
+
+def _combine(
+    added: list[Value | None], subtracted: list[Value | None] | None = None
+) -> Value | None:
+    """Return added minus subtracted as power; None if one is missing or units differ.
+
+    A missing phase would give too small a total, and values of different units do
+    not add up.
+    """
+    total = Decimal(0)
+    units = set()
+    for sign, values in ((1, added), (-1, subtracted or [])):
+        for value in values:
+            if value is None:
+                return None
+            total += sign * value.value
+            units.add(value.unit)
+    if len(units) != 1:
+        return None
+    return Value(quantity="power", tariff=0, phase=0, value=total)
+
+
 @dataclass(frozen=True, slots=True)
 class Record:
     """Latest record of the meter."""
@@ -251,6 +280,28 @@ class Record:
     age_ms: int
     profile_id: str
     values: tuple[Value, ...]
+
+    @property
+    def power(self) -> Value | None:
+        """Return the total power, positive for import, or None without one.
+
+        In this order: power as the meter sends it; power_import minus
+        power_export; the sum of L1 to L3 of power; the sum of L1 to L3 of
+        power_import minus that of power_export. Some meters send power only per
+        phase, others import and export apart. power_import alone is not the
+        total: it stays 0 W while the household feeds in.
+        """
+
+        def find(quantity: str, phases: tuple[int, ...] = (0,)) -> list[Value | None]:
+            return [_find(self.values, quantity, phase) for phase in phases]
+
+        lines = (1, 2, 3)
+        return (
+            _find(self.values, "power")
+            or _combine(find("power_import"), find("power_export"))
+            or _combine(find("power", lines))
+            or _combine(find("power_import", lines), find("power_export", lines))
+        )
 
     @classmethod
     def from_json(cls, data: dict[str, Any]) -> Record:
