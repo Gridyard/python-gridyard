@@ -386,7 +386,7 @@ class State:
 
 @dataclass(frozen=True, slots=True)
 class FirmwareRelease:
-    """Release from manifest.json of the firmware repository."""
+    """Release from the manifest of one variant in the firmware repository."""
 
     version: str
     variant: str
@@ -398,7 +398,7 @@ class FirmwareRelease:
 
     @classmethod
     def from_json(cls, data: dict[str, Any]) -> FirmwareRelease:
-        """Parse manifest.json; the SHA-256 value is compared in lower case."""
+        """Parse a manifest; the SHA-256 value is compared in lower case."""
         return cls(
             version=data["version"],
             variant=data["variant"],
