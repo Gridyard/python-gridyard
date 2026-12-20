@@ -69,11 +69,13 @@ start) and `meter_hint`, which is `REPLACED_SUSPECTED` when the device suspects 
 meter. Values this library does not know become `DetectPhase.UNKNOWN`,
 `DetectResult.OTHER` and `MeterHint.UNKNOWN`.
 
-Firmware releases come from `manifest.json` of the latest release in
-[Gridyard/firmware](https://github.com/Gridyard/firmware): `fetch_release()` reads it,
-`fetch_image()` downloads the image and checks size and SHA-256 before it goes to a device.
-A release fits a device only if its `variant` equals the one the device reports in
-`DeviceInfo` and `State`; a device that reports no variant gets no release.
+Firmware releases come from the latest release in [Gridyard/firmware](https://github.com/Gridyard/firmware), with
+one manifest per variant, such as `smartmeter-8mb.json`. `fetch_release(websession, variant)` reads
+`releases/latest/download/<variant>.json` (`MANIFEST_URL`; another address takes `{variant}` the same way). A
+variant that is not a plain file name raises `GridyardError` without a request; a release without a manifest for the
+variant raises `CannotConnect` (404). `fetch_image()` downloads the image and checks size and SHA-256 before it goes
+to a device. A release fits a device only if its `variant` equals the one the device reports in `DeviceInfo` and
+`State`; a device that reports no variant gets no release, so do not call `fetch_release()` for it.
 
 To check a device from the command line, put the setup code in a file and run:
 
