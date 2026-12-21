@@ -33,6 +33,8 @@ from .models import (
     Profile,
     Quality,
     Record,
+    Rollback,
+    RollbackReason,
     State,
     Value,
 )
@@ -66,6 +68,8 @@ __all__ = [
     "ProfileUnknown",
     "Quality",
     "Record",
+    "Rollback",
+    "RollbackReason",
     "SessionLost",
     "State",
     "StorageFailed",

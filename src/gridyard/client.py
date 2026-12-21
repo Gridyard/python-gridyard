@@ -39,8 +39,11 @@ RESTART_TIMEOUT_S = 60.0
 # Upload of an image: blocks for the progress, time limit for the whole upload.
 UPLOAD_BLOCK_SIZE = 16384
 UPLOAD_TIMEOUT_S = 300.0
-# After the upload: restart, trial boot (60 s) and confirmation, at most 3 min.
-UPDATE_CONFIRM_TIMEOUT_S = 180.0
+# After the upload: restart and trial boot. The device confirms 60 s after the start
+# at the earliest and falls back 600 s after it at the latest; 60 s more for the two
+# restarts. update() reads state every RESTART_POLL_INTERVAL_S during the trial boot
+# too: on the local path these reads deliver the record that proves the meter works.
+UPDATE_CONFIRM_TIMEOUT_S = 660.0
 # profile with this value removes the stored profile; it is never a profile ID.
 REMOVE_PROFILE = "-"
 # A detection runs at most 180 s on the device; the client polls state every 3 s
@@ -184,7 +187,8 @@ class GridyardClient:
         The image goes to the device only after update-begin accepted version, size
         and SHA-256. on_progress gets bytes sent and total during the upload. After
         the upload the device restarts into a trial boot; it confirms the new
-        version (axis update idle) or falls back (update failed, UpdateFellBack).
+        version (axis update idle) or falls back (update failed, UpdateFellBack
+        with the reason from rollback in state). This takes up to 11 min.
         """
         boot_id = (await self.state()).boot_id
         offer = {
@@ -220,8 +224,15 @@ class GridyardClient:
                 continue
             update = state.axes["update"]
             if update.state == "failed":
-                msg = f"update: device fell back to {state.firmware} ({update.error})"
-                raise UpdateFellBack(msg, state.firmware)
+                rollback = state.rollback
+                reason = (
+                    rollback.reason
+                    if rollback is not None and rollback.version == version
+                    else None
+                )
+                why = update.error if reason is None else reason.value
+                msg = f"update: device fell back to {state.firmware} ({why})"
+                raise UpdateFellBack(msg, state.firmware, reason)
             if update.state == "idle" and state.firmware == version:
                 return
         msg = f"update: {version} not confirmed within {UPDATE_CONFIRM_TIMEOUT_S} s"
