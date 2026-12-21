@@ -42,7 +42,7 @@ asyncio.run(main(input("Setup code: ")))
 | `detect()` | `detect` | starts a meter detection on the device, at most 3 min |
 | `wait_for_detect(on_progress)` | `state` | `DetectStatus` with the result; after `FOUND` once the device restarted with the profile |
 | `detect_state()` | `detect-state` | `DetectState`: `detect` and `meter_hint` without the rest of `state` |
-| `update(version, image, on_progress)` | `update-begin`, `POST /update` | uploads the image; returns once the device confirmed the version after its trial boot, `UpdateFellBack` after a fallback |
+| `update(version, image, on_progress)` | `update-begin`, `POST /update` | uploads the image; returns once the device confirmed the version after its trial boot, `UpdateFellBack` after a fallback; up to 11 min |
 
 The client sets up the encrypted session (Security 2) on the first request and again
 after a failed one. It sends the session cookie itself, so the `ClientSession` must use
@@ -63,6 +63,14 @@ stays 0 W while the household feeds in.
 
 `DeviceInfo.wifi_ssid` is the name of the Wi-Fi stored on the device, `None` without one and from firmware that
 predates it. Bytes that are not valid UTF-8 and control characters arrive as U+FFFD. The library does not log it.
+
+During the trial boot `update()` reads `state` every 2 s. The device confirms the new version 60 s after its start
+at the earliest and falls back 600 s after it at the latest, so `update()` waits up to 660 s after the upload. On the
+local path these reads deliver the record that proves the meter works; without them the device falls back with
+`no_meter`. `UpdateFellBack` carries `firmware`, the version the device runs again, and `reason`, a `RollbackReason`
+(`CRASH`, `HEAP`, `NO_CLOUD`, `NO_METER`, or `UNKNOWN` for one this library does not know); `None` when the device
+does not know it. `State.rollback` is the discarded trial boot (`version`, `reason`) until the next update, `None`
+without one and from firmware that predates it.
 
 `State` carries the latest detection as `detect` (`None` before the first one since the
 start) and `meter_hint`, which is `REPLACED_SUSPECTED` when the device suspects a new

@@ -24,6 +24,8 @@ from gridyard import (
     ProfileUnknown,
     Quality,
     Record,
+    Rollback,
+    RollbackReason,
     SessionLost,
     StorageFailed,
     UpdateFailed,
@@ -746,11 +748,56 @@ async def test_update_falls_back(
 
     update_device.on_update = fell_back
 
-    with pytest.raises(UpdateFellBack, match=r"fell back to v0\.5\.0") as raised:
+    with pytest.raises(
+        UpdateFellBack, match=r"fell back to v0\.5\.0 \(UPDATE_FAILED\)"
+    ) as raised:
         await gridyard_client.update(NEW_FIRMWARE, IMAGE)
 
     assert raised.value.firmware == "v0.5.0"
+    assert raised.value.reason is None
     assert not isinstance(raised.value, DeviceError)
+
+
+@pytest.mark.usefixtures("fast_restart")
+@pytest.mark.parametrize(
+    ("rollback", "reason"),
+    [
+        ({"version": NEW_FIRMWARE, "reason": "no_cloud"}, RollbackReason.NO_CLOUD),
+        ({"version": NEW_FIRMWARE, "reason": "no_meter"}, RollbackReason.NO_METER),
+        ({"version": NEW_FIRMWARE, "reason": None}, None),
+        ({"version": "v0.5.1", "reason": "crash"}, None),
+    ],
+)
+async def test_update_falls_back_with_reason(
+    gridyard_client: GridyardClient,
+    update_device: FakeDevice,
+    device_state: dict[str, Any],
+    rollback: dict[str, Any],
+    reason: RollbackReason | None,
+) -> None:
+    """Test UpdateFellBack carries the reason of the discarded trial boot.
+
+    Without a reason the message names the error of the update axis. A rollback of
+    another version stays from an earlier update and says nothing about this one.
+    """
+
+    def fell_back(_version: str) -> None:
+        restart(update_device, device_state)
+        set_update_axis(device_state, "failed", "UPDATE_FAILED")
+        device_state["state"]["rollback"] = rollback
+
+    update_device.on_update = fell_back
+    shown = "UPDATE_FAILED" if reason is None else reason.value
+
+    with pytest.raises(UpdateFellBack, match=rf"v0\.5\.0 \({shown}\)") as raised:
+        await gridyard_client.update(NEW_FIRMWARE, IMAGE)
+
+    assert raised.value.reason is reason
+
+
+def test_update_waits_for_whole_trial_boot() -> None:
+    """Test update() waits past the latest fallback of the device, 600 s after start."""
+    assert client.UPDATE_CONFIRM_TIMEOUT_S >= 600 + 60
 
 
 @pytest.mark.usefixtures("device_state")
@@ -841,6 +888,44 @@ async def test_state_without_detection(
     assert state.profile_id == "sml-ebz-dd3"
     assert state.detect is None
     assert state.meter_hint is None
+    assert state.rollback is None
+
+
+@pytest.mark.parametrize(
+    ("rollback", "expected"),
+    [
+        (None, None),
+        (
+            {"version": "v0.6.0", "reason": "no_cloud"},
+            Rollback("v0.6.0", RollbackReason.NO_CLOUD),
+        ),
+        (
+            {"version": "v0.6.0", "reason": "crash"},
+            Rollback("v0.6.0", RollbackReason.CRASH),
+        ),
+        (
+            {"version": "v0.6.0", "reason": "heap"},
+            Rollback("v0.6.0", RollbackReason.HEAP),
+        ),
+        ({"version": "v0.6.0", "reason": None}, Rollback("v0.6.0", None)),
+        (
+            {"version": "v0.6.0", "reason": "brownout"},
+            Rollback("v0.6.0", RollbackReason.UNKNOWN),
+        ),
+    ],
+)
+async def test_state_rollback(
+    gridyard_client: GridyardClient,
+    device_state: dict[str, Any],
+    rollback: dict[str, Any] | None,
+    expected: Rollback | None,
+) -> None:
+    """Test the rollback field: a discarded trial boot with its reason."""
+    device_state["state"]["rollback"] = rollback
+
+    state = await gridyard_client.state()
+
+    assert state.rollback == expected
 
 
 async def test_state_without_profile(

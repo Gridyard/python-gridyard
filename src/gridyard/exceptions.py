@@ -3,6 +3,8 @@
 import contextlib
 from collections.abc import Iterator
 
+from .models import RollbackReason
+
 
 class GridyardError(Exception):
     """Base class for gridyard errors."""
@@ -25,12 +27,18 @@ class FirmwareTooOld(GridyardError):
 
 
 class UpdateFellBack(GridyardError):
-    """The device did not confirm the new firmware and runs the previous one again."""
+    """The device did not confirm the new firmware and runs the previous one again.
 
-    def __init__(self, message: str, firmware: str) -> None:
-        """Store the firmware the device runs after the fallback."""
+    reason says why, as the device reports it in state; None when it does not know.
+    """
+
+    def __init__(
+        self, message: str, firmware: str, reason: RollbackReason | None = None
+    ) -> None:
+        """Store the firmware the device runs after the fallback and the reason."""
         super().__init__(message)
         self.firmware = firmware
+        self.reason = reason
 
 
 class DeviceError(GridyardError):

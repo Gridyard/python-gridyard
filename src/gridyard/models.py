@@ -97,6 +97,45 @@ class MeterHint(StrEnum):
         return cls.UNKNOWN
 
 
+class RollbackReason(StrEnum):
+    """Why the device discarded a trial boot; UNKNOWN stands for a reason unknown here.
+
+    CRASH: a restart during the trial boot, also a power cut. HEAP: too little free
+    heap. NO_CLOUD: no MQTT message acknowledged by the broker. NO_METER: no new valid
+    record arrived, on the local path no record delivered by the local API.
+    """
+
+    CRASH = "crash"
+    HEAP = "heap"
+    NO_CLOUD = "no_cloud"
+    NO_METER = "no_meter"
+    UNKNOWN = "unknown"
+
+    @classmethod
+    def _missing_(cls, _value: object) -> RollbackReason:
+        return cls.UNKNOWN
+
+
+@dataclass(frozen=True, slots=True)
+class Rollback:
+    """Trial boot the device discarded, kept until the next update overwrites the slot.
+
+    reason is None when the discarded image did not record one.
+    """
+
+    version: str
+    reason: RollbackReason | None
+
+    @classmethod
+    def from_json(cls, data: dict[str, Any]) -> Rollback:
+        """Parse the rollback field of state."""
+        reason = data.get("reason")
+        return cls(
+            version=data["version"],
+            reason=None if reason is None else RollbackReason(reason),
+        )
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class DetectStatus:
     """Progress and result of the latest meter detection since the device started.
@@ -138,6 +177,12 @@ def _meter_hint_from_json(data: dict[str, Any]) -> MeterHint | None:
     """Parse the meter_hint field; null and firmware without it give None."""
     hint = data.get("meter_hint")
     return None if hint is None else MeterHint(hint)
+
+
+def _rollback_from_json(data: dict[str, Any]) -> Rollback | None:
+    """Parse the rollback field; null and firmware without it give None."""
+    rollback = data.get("rollback")
+    return None if rollback is None else Rollback.from_json(rollback)
 
 
 @dataclass(frozen=True, slots=True)
@@ -352,6 +397,7 @@ class State:
     diag: dict[str, Any]
     detect: DetectStatus | None
     meter_hint: MeterHint | None
+    rollback: Rollback | None = None
 
     @classmethod
     def from_json(cls, data: dict[str, Any]) -> State:
@@ -361,7 +407,8 @@ class State:
         example without profile or right after the start. profile_id is the profile
         the meter service runs with, None without one. Firmware that predates
         variants sends no variant; firmware that predates meter detection sends
-        neither detect nor meter_hint.
+        neither detect nor meter_hint. rollback is the trial boot the device
+        discarded, None without one and from firmware that predates it.
         """
         live = data["record"]
         records = live["records"] if live is not None else []
@@ -381,6 +428,7 @@ class State:
             diag=state["diag"],
             detect=_detect_from_json(state),
             meter_hint=_meter_hint_from_json(state),
+            rollback=_rollback_from_json(state),
         )
 
 
