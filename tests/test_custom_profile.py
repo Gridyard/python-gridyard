@@ -301,7 +301,7 @@ def test_suggestions_once_per_quantity() -> None:
 
 def test_suggestions_prefer_present_value() -> None:
     """Test *0 counts only if the meter sends the quantity in no other way."""
-    values = suggested(telegram("1.8.0*0", "2.8.0*0", "1.8.0"))
+    values = suggested(telegram("1.8.0*0", "2.8.0*0", "1.8.0", family="iec62056-21"))
 
     assert [value.obis for value in values] == ["1.8.0", "2.8.0*0"]
 
@@ -654,6 +654,7 @@ MATCHES = {
     "default-f": ("1-0:16.7.0", "iec62056-21", "1-0:16.7.0*255", True),
     "billing-period": ("1-0:16.7.0", "iec62056-21", "1-0:16.7.0*1", False),
     "dlms-ignores-f": ("1-0:16.7.0", "dlms", "1-0:16.7.0*1", True),
+    "sml-ignores-f": ("1-0:16.7.0", "sml", "1-0:16.7.0*1", True),
 }
 
 
@@ -678,6 +679,33 @@ def test_find_first_with_unit() -> None:
     assert telegram(codes=(varh, first)).find(power) is None
     unknown = ProfileValue("newer", 0, 0, required=False, obis="1-0:16.7.0")
     assert telegram(codes=(varh, first)).find(unknown) == varh
+
+
+@pytest.mark.parametrize(
+    ("family", "found"), [("dlms", True), ("sml", False), ("iec62056-21", False)]
+)
+def test_find_without_unit(family: str, *, found: bool) -> None:
+    """Test only DLMS takes a value that comes without its unit."""
+    code = TelegramCode("1-0:16.7.0", None, None, Decimal(1))
+    power = ProfileValue("power", 0, 0, required=False, obis="1-0:16.7.0")
+
+    assert telegram(family=family, codes=(code,)).find(power) == (
+        code if found else None
+    )
+
+
+@pytest.mark.parametrize(
+    ("family", "obis"),
+    [("sml", []), ("dlms", []), ("iec62056-21", ["1-0:1.8.0"])],
+)
+def test_suggestions_as_read(family: str, obis: list[str]) -> None:
+    """Test no value is suggested with a reading that the device would not take.
+
+    SML and DLMS ignore F, so the past billing period hides the present value.
+    """
+    source = telegram("1-0:1.8.0*1", "1-0:1.8.0", family=family)
+
+    assert [value.obis for value in suggested(source)] == obis
 
 
 def test_find_position() -> None:
