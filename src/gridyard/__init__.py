@@ -20,9 +20,11 @@ from .exceptions import (
 )
 from .firmware import MANIFEST_URL, fetch_image, fetch_release
 from .models import (
+    PROFILE_VALUES_MAX,
     UNITS,
     Axis,
     Catalog,
+    CustomProfile,
     DetectPhase,
     DetectResult,
     DetectState,
@@ -38,6 +40,8 @@ from .models import (
     Rollback,
     RollbackReason,
     State,
+    Telegram,
+    TelegramCode,
     Value,
 )
 from .session import DeviceSession
@@ -45,6 +49,7 @@ from .session import DeviceSession
 __all__ = [
     "API",
     "MANIFEST_URL",
+    "PROFILE_VALUES_MAX",
     "UNITS",
     "ApiUnsupported",
     "AuthFailed",
@@ -53,6 +58,7 @@ __all__ = [
     "Catalog",
     "ConfigConflict",
     "ConfigInvalid",
+    "CustomProfile",
     "DetectPhase",
     "DetectResult",
     "DetectState",
@@ -77,6 +83,8 @@ __all__ = [
     "SessionLost",
     "State",
     "StorageFailed",
+    "Telegram",
+    "TelegramCode",
     "UpdateFailed",
     "UpdateFellBack",
     "UpdateRejected",

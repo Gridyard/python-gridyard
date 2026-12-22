@@ -460,10 +460,10 @@ async def test_profile_values(
     assert await gridyard_client.profile_values() == ProfileValues(
         profile_id="custom-7f4a2e00af0915a5",
         values=(
-            ProfileValue("energy_import", tariff=0, phase=0, required=True),
-            ProfileValue("energy_export", tariff=0, phase=0, required=True),
-            ProfileValue("power", tariff=0, phase=0, required=False),
-            ProfileValue("power", tariff=0, phase=1, required=False),
+            ProfileValue("energy_import", 0, 0, required=True, obis="1-0:1.8.0"),
+            ProfileValue("energy_export", 0, 0, required=True, obis="1-0:2.8.0"),
+            ProfileValue("power", 0, 0, required=False, obis="1-0:16.7.0"),
+            ProfileValue("power", 0, 1, required=False, obis="1-0:36.7.0"),
         ),
     )
     assert device.applied == [("profile-values", b'{"api":1,"offset":0}')]

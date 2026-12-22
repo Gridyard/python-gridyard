@@ -23,6 +23,7 @@ from .exceptions import (
 from .models import (
     UNITS,
     Catalog,
+    CustomProfile,
     DetectResult,
     DetectState,
     DetectStatus,
@@ -31,6 +32,8 @@ from .models import (
     ProfileValue,
     ProfileValues,
     State,
+    Telegram,
+    TelegramCode,
 )
 from .session import REQUEST_TIMEOUT_S, DeviceSession
 
@@ -92,10 +95,11 @@ class GridyardClient:
 
     async def profiles(self) -> Catalog:
         """Read the whole profile catalog page by page."""
-        catalog, profiles = await self._pages(
+        page, profiles = await self._pages(
             "profiles", "catalog", "profiles", Profile.from_json
         )
-        return Catalog(catalog=catalog, profiles=profiles)
+        with invalid_response("profiles"):
+            return Catalog(catalog=page["catalog"], profiles=profiles)
 
     async def profile_values(self) -> ProfileValues:
         """Read which values the active meter profile reads, page by page.
@@ -107,13 +111,78 @@ class GridyardClient:
         if not await self._session.supports("profile-values"):
             msg = "profile-values: the firmware of the device lacks this endpoint"
             raise FirmwareTooOld(msg)
-        profile_id, values = await self._pages(
+        page, values = await self._pages(
             "profile-values", "profile", "values", ProfileValue.from_json
         )
-        return ProfileValues(
-            profile_id=profile_id or None,
-            values=tuple(value for value in values if value.quantity in UNITS),
+        with invalid_response("profile-values"):
+            return ProfileValues(
+                profile_id=page["profile"] or None,
+                values=tuple(value for value in values if value.quantity in UNITS),
+            )
+
+    async def supports_custom_profiles(self) -> bool:
+        """Return if telegram() and the methods for a custom profile work."""
+        return await self._session.supports("codes") and await self._session.supports(
+            "custom-profile"
         )
+
+    async def telegram(self) -> Telegram | None:
+        """Read all codes of the latest telegram; None before the first one.
+
+        The telegram comes from the active profile or from the latest detection,
+        also from one that found no profile. Meters on M-Bus and Kamstrup send no
+        codes.
+        """
+        page, codes = await self._pages(
+            "codes", "snapshot", "codes", TelegramCode.from_json
+        )
+        with invalid_response("codes"):
+            if page["source"] is None:
+                return None
+            return Telegram.from_json(page, codes)
+
+    async def custom_profile(self) -> CustomProfile | None:
+        """Read which custom profile the device stores, None without one."""
+        return _custom_profile(await self._json("custom-profile", {}))
+
+    async def set_custom_profile(self, definition: dict[str, Any]) -> CustomProfile:
+        """Store a custom profile and select it; return once the device reads with it.
+
+        Telegram.definition() makes the definition. It replaces the custom profile
+        the device had. A rejected one raises ConfigInvalid with the field.
+        """
+        state = await self.state()
+        # A lost answer is not sent again: the restart shows that the device took it.
+        with contextlib.suppress(SessionLost):
+            response = await self._json(
+                "custom-profile", {"definition": definition}, idempotent=False
+            )
+            stored = _custom_profile(response)
+            if stored is not None and stored.id == state.profile_id:
+                return stored  # the active profile: no restart
+        info = await self._wait_for_restart("custom-profile", state.boot_id)
+        stored = await self.custom_profile()
+        if stored is None or info.profile_id != stored.id:
+            msg = f"custom-profile: device restarted with {info.profile_id}"
+            raise GridyardError(msg)
+        return stored
+
+    async def delete_custom_profile(self) -> None:
+        """Delete the custom profile; return once the device runs without it.
+
+        If it is active, the device restarts and has no profile afterwards.
+        """
+        state = await self.state()
+        stored = await self.custom_profile()
+        if stored is None:
+            return
+        with contextlib.suppress(SessionLost):
+            await self._json("custom-profile", {"definition": None}, idempotent=False)
+        if state.profile_id == stored.id:
+            await self._wait_for_restart("custom-profile", state.boot_id)
+        if await self.custom_profile() is not None:
+            msg = "custom-profile: the device still has the custom profile"
+            raise GridyardError(msg)
 
     async def set_profile(self, profile_id: str) -> None:
         """Select the meter profile; return once the device restarted with it."""
@@ -260,14 +329,20 @@ class GridyardClient:
     async def _send_and_wait_for_restart(self, endpoint: str, value: str) -> DeviceInfo:
         """Send a value, wait for the restart it causes and return device-info after it.
 
-        The device restarts 1 s after its answer. A new boot_id in state shows the
-        restart; device-info answers before it would still show the old state. A
-        lost answer is not sent again, since the device may have taken the value;
+        A lost answer is not sent again, since the device may have taken the value;
         the restart shows that it did.
         """
         boot_id = (await self.state()).boot_id
         with contextlib.suppress(SessionLost):
             await self._text(endpoint, value)
+        return await self._wait_for_restart(endpoint, boot_id)
+
+    async def _wait_for_restart(self, endpoint: str, boot_id: str) -> DeviceInfo:
+        """Wait until the device restarted after boot_id; return device-info then.
+
+        The device restarts 1 s after its answer. A new boot_id in state shows the
+        restart; device-info answers before it would still show the old state.
+        """
         loop = asyncio.get_running_loop()
         deadline = loop.time() + RESTART_TIMEOUT_S
         while loop.time() < deadline:
@@ -287,11 +362,11 @@ class GridyardClient:
         id_field: str,
         list_field: str,
         parse: Callable[[dict[str, Any]], T],
-    ) -> tuple[str, tuple[T, ...]]:
-        """Read a list page by page and return its ID and entries.
+    ) -> tuple[dict[str, Any], tuple[T, ...]]:
+        """Read a list page by page and return its first page and all entries.
 
         Every page names the ID of the list; if it changes in between, the list is
-        read again from the start.
+        read again from the start. An empty list needs no ID.
         """
         for _ in range(PAGED_ATTEMPTS):
             read = await self._read_pages(endpoint, id_field, list_field, parse)
@@ -306,23 +381,23 @@ class GridyardClient:
         id_field: str,
         list_field: str,
         parse: Callable[[dict[str, Any]], T],
-    ) -> tuple[str, tuple[T, ...]] | None:
+    ) -> tuple[dict[str, Any], tuple[T, ...]] | None:
         """Read all pages; None if the ID of the list changed in between."""
-        list_id = None
+        first_page: dict[str, Any] | None = None
         entries: list[T] = []
         while True:
             page = await self._json(endpoint, {"offset": len(entries)})
             with invalid_response(endpoint):
-                page_id = page[id_field]
                 total = page["total"]
+                page_id = page[id_field] if total else None
                 page_entries = [parse(entry) for entry in page[list_field]]
-            if list_id is None:
-                list_id = page_id
-            if page_id != list_id:
+            if first_page is None:
+                first_page = page
+            elif page_id != first_page[id_field]:
                 return None
             entries.extend(page_entries)
             if len(entries) >= total:
-                return list_id, tuple(entries)
+                return first_page, tuple(entries)
             if not page_entries:
                 msg = f"{endpoint}: empty page at offset {len(entries)} of {total}"
                 raise GridyardError(msg)
@@ -347,6 +422,13 @@ class GridyardClient:
             raise device_error(endpoint, answer)
 
 
+def _custom_profile(response: dict[str, Any]) -> CustomProfile | None:
+    """Return the custom profile a custom-profile response names."""
+    with invalid_response("custom-profile"):
+        stored = response["custom_profile"]
+        return None if stored is None else CustomProfile.from_json(stored)
+
+
 def _json_response(endpoint: str, raw: bytes) -> dict[str, Any]:
     """Return a JSON response of the local API, or raise its error."""
     try:
@@ -363,6 +445,7 @@ def _json_response(endpoint: str, raw: bytes) -> dict[str, Any]:
             response["error"],
             retryable=response.get("retryable", False),
             retry_after_s=response.get("retry_after_s"),
+            field=response.get("field"),
         )
     if response.get("api") != API:
         msg = f"{endpoint}: local API {response.get('api')}, expected {API}"

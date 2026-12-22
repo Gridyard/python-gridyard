@@ -3,7 +3,9 @@
 Parsers take the decoded JSON of a response and ignore fields they do not know.
 """
 
-from dataclasses import dataclass
+import re
+from collections.abc import Sequence
+from dataclasses import dataclass, replace
 from decimal import Decimal
 from enum import StrEnum
 from typing import Any
@@ -269,12 +271,16 @@ class ProfileValue:
     """Value a meter profile reads; tariff and phase as in Value.
 
     required: part of every complete record; without it the quality is PARTIAL.
+    The device finds the value in the telegram by its OBIS code, or by its position
+    if the meter sends no codes; both are None for M-Bus and Kamstrup.
     """
 
     quantity: str
     tariff: int
     phase: int
     required: bool
+    obis: str | None = None
+    position: int | None = None
 
     @classmethod
     def from_json(cls, data: dict[str, Any]) -> ProfileValue:
@@ -284,7 +290,21 @@ class ProfileValue:
             tariff=data.get("tariff", 0),
             phase=data.get("phase", 0),
             required=data.get("required", False),
+            obis=data.get("obis"),
+            position=data.get("position"),
         )
+
+    def to_json(self) -> dict[str, Any]:
+        """Return the value for the definition of a custom profile."""
+        fields = {
+            "quantity": self.quantity,
+            "tariff": self.tariff or None,
+            "phase": self.phase or None,
+            "required": self.required or None,
+            "obis": self.obis,
+            "position": self.position,
+        }
+        return {name: field for name, field in fields.items() if field is not None}
 
 
 @dataclass(frozen=True, slots=True)
@@ -448,6 +468,182 @@ class Record:
             profile_id=data["profile"]["id"],
             values=values,
         )
+
+
+# Limits of a custom profile: values, and required ones among them.
+PROFILE_VALUES_MAX = 16
+_REQUIRED_MAX = 8
+# Every profile in the catalog that asks its meter does so every 30 s.
+_REQUEST_INTERVAL_S = 30
+# Quantity per group C and D of an OBIS code of electricity. C is the one of the total;
+# L1 to L3 add 20, 40 and 60. D 8 is a meter reading, with the tariff in E.
+_READING = 8
+_OBIS_QUANTITIES: dict[tuple[int, int], str] = {
+    (1, _READING): "energy_import",
+    (2, _READING): "energy_export",
+    (3, _READING): "reactive_energy_import",
+    (4, _READING): "reactive_energy_export",
+    (1, 7): "power_import",
+    (2, 7): "power_export",
+    (9, 7): "apparent_power",
+    (11, 7): "current",
+    (12, 7): "voltage",
+    (13, 7): "power_factor",
+    (14, 7): "frequency",
+    (16, 7): "power",
+}
+# Some meters mark the present value with *0; any other *F is a past billing period.
+_OBIS = re.compile(r"(?:1-\d+:)?(\d+)\.(\d+)\.(\d+)(?:\*0)?", re.ASCII)
+_OBIS_NONE = 255
+_OBIS_PHASE_STEP = 20
+_LINES_MAX = 3
+_TARIFF_MAX = 9
+# Angle of the current to the voltage of the same line, by group E of 81.7.
+_OBIS_ANGLES = (81, 7)
+_ANGLE_LINES = {4: 1, 15: 2, 26: 3}
+# Meter readings: what the catalog requires. Power is missing until the PIN is entered.
+_READINGS = frozenset({"energy_import", "energy_export"})
+
+
+@dataclass(frozen=True, slots=True)
+class TelegramCode:
+    """Code the meter sends, with its value; also one no profile reads.
+
+    unit is that of the contract, the text of the meter for one unknown to the
+    device, and None without one. position stands for a meter that sends no codes;
+    then obis and unit are None.
+    """
+
+    obis: str | None
+    position: int | None
+    unit: str | None
+    value: Decimal
+
+    @classmethod
+    def from_json(cls, data: dict[str, Any]) -> TelegramCode:
+        """Parse one entry of a codes page."""
+        return cls(
+            obis=data.get("obis"),
+            position=data.get("position"),
+            unit=data.get("unit"),
+            value=Decimal(data["m"]).scaleb(data["e"]),
+        )
+
+    @property
+    def suggestion(self) -> ProfileValue | None:
+        """Return what the code means by the OBIS standard; None if that is unclear.
+
+        Unclear are codes of the manufacturer, values of past billing periods (*F)
+        and codes whose unit does not fit the quantity.
+        """
+        match = _OBIS.fullmatch(self.obis or "")
+        if match is None:
+            return None
+        group_c, group_d, group_e = map(int, match.groups())
+        if (group_c, group_d) == _OBIS_ANGLES and group_e in _ANGLE_LINES:
+            quantity, tariff, phase = "phase_angle", 0, _ANGLE_LINES[group_e]
+        else:
+            phase = (group_c - 1) // _OBIS_PHASE_STEP
+            base = (group_c - phase * _OBIS_PHASE_STEP, group_d)
+            quantity = _OBIS_QUANTITIES.get(base) if phase <= _LINES_MAX else None
+            tariff = 0 if group_e == _OBIS_NONE else group_e
+        tariff_max = _TARIFF_MAX if group_d == _READING else 0
+        if quantity is None or tariff > tariff_max or self.unit != UNITS[quantity]:
+            return None
+        return ProfileValue(quantity, tariff, phase, required=False, obis=self.obis)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Telegram:
+    """Latest telegram of the meter with all its codes, the base of a custom profile.
+
+    serial and request say how the telegram arrived, as in a definition. locked: the
+    telegram is encrypted and the meter key is missing or wrong, so there are no
+    codes. truncated: the meter may send more codes than the device reads.
+    """
+
+    family: str
+    serial: dict[str, Any]
+    request: dict[str, Any] | None
+    encrypted: bool
+    truncated: bool
+    codes: tuple[TelegramCode, ...]
+
+    @classmethod
+    def from_json(
+        cls, data: dict[str, Any], codes: tuple[TelegramCode, ...]
+    ) -> Telegram:
+        """Parse the first codes page; codes are those of all pages."""
+        return cls(
+            family=data["family"],
+            serial=data["serial"],
+            request=data.get("request"),
+            encrypted=data.get("encrypted", False),
+            truncated=data.get("truncated", False),
+            codes=codes,
+        )
+
+    @property
+    def locked(self) -> bool:
+        """Return if the device could not decrypt the telegram."""
+        return self.encrypted and not self.codes
+
+    @property
+    def suggestions(self) -> tuple[tuple[ProfileValue, TelegramCode], ...]:
+        """Return the values a profile can read, each with its code.
+
+        A quantity with the same tariff and phase counts once, as in a profile;
+        a code without *F wins, since *0 can also be a past billing period.
+        """
+        found: dict[tuple[str, int, int], tuple[ProfileValue, TelegramCode]] = {}
+        for code in sorted(self.codes, key=lambda code: "*" in (code.obis or "")):
+            value = code.suggestion
+            if value is not None:
+                key = (value.quantity, value.tariff, value.phase)
+                found.setdefault(key, (value, code))
+        return tuple(found.values())
+
+    def definition(self, model: str, values: Sequence[ProfileValue]) -> dict[str, Any]:
+        """Return the definition of a custom profile that reads values.
+
+        Meter readings are required, totals first, up to the limit of the device.
+        Without one the first value is, since a profile needs one.
+        """
+        readings = sorted(
+            (
+                value
+                for value in values
+                if value.quantity in _READINGS and not value.phase
+            ),
+            key=lambda value: value.tariff,
+        )
+        required = readings[:_REQUIRED_MAX] or values[:1]
+        definition: dict[str, Any] = {
+            "model": model,
+            "family": self.family,
+            "serial": self.serial,
+            "values": [
+                replace(value, required=value in required).to_json() for value in values
+            ],
+        }
+        if self.request is not None:
+            definition["request"] = {**self.request, "interval_s": _REQUEST_INTERVAL_S}
+        if self.encrypted:
+            definition["encrypted"] = True
+        return definition
+
+
+@dataclass(frozen=True, slots=True)
+class CustomProfile:
+    """Custom profile stored on the device, also while another profile is active."""
+
+    id: str
+    model: str
+
+    @classmethod
+    def from_json(cls, data: dict[str, Any]) -> CustomProfile:
+        """Parse the custom_profile field."""
+        return cls(id=data["id"], model=data["model"])
 
 
 @dataclass(frozen=True, slots=True)

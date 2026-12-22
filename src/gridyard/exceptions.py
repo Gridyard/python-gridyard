@@ -52,11 +52,13 @@ class DeviceError(GridyardError):
         *,
         retryable: bool = False,
         retry_after_s: int | None = None,
+        field: str | None = None,
     ) -> None:
-        """Store the retry hints of the error response (JSON endpoints only)."""
+        """Store the details of the error response (JSON endpoints only)."""
         super().__init__(message)
         self.retryable = retryable
         self.retry_after_s = retry_after_s
+        self.field = field
 
 
 class ApiUnsupported(DeviceError):
@@ -66,7 +68,10 @@ class ApiUnsupported(DeviceError):
 
 
 class ConfigInvalid(DeviceError):
-    """A field is missing or has the wrong format."""
+    """A field is missing or has the wrong format.
+
+    field names it for a custom profile, such as serial.baud or values.3.obis.
+    """
 
     code = "CONFIG_INVALID"
 
@@ -128,11 +133,16 @@ def device_error(
     *,
     retryable: bool = False,
     retry_after_s: int | None = None,
+    field: str | None = None,
 ) -> DeviceError:
     """Return the exception for an error code; unknown codes give DeviceError."""
     error = DEVICE_ERRORS.get(code, DeviceError)
+    where = "" if field is None else f" ({field})"
     return error(
-        f"{endpoint}: {code}", retryable=retryable, retry_after_s=retry_after_s
+        f"{endpoint}: {code}{where}",
+        retryable=retryable,
+        retry_after_s=retry_after_s,
+        field=field,
     )
 
 

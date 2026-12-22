@@ -38,6 +38,10 @@ asyncio.run(main(input("Setup code: ")))
 | `profiles()` | `profiles` | `Catalog`, read page by page |
 | `profile_values()` | `profile-values` | `ProfileValues`: which values the active profile reads, before the meter sends them |
 | `set_profile(id)` | `profile` | returns once the device restarted with the profile |
+| `telegram()` | `codes` | `Telegram`: all codes the meter sends, with unit and value; `None` before the first telegram |
+| `custom_profile()` | `custom-profile` | `CustomProfile` (`id`, `model`) stored on the device, or `None` |
+| `set_custom_profile(definition)` | `custom-profile` | stores and selects a custom profile; returns it once the device reads with it |
+| `delete_custom_profile()` | `custom-profile` | returns once the device runs without the custom profile |
 | `remove_profile()` | `profile` with `-` | returns once the device runs without profile |
 | `set_meter_key(key)` | `meter-key` | returns once the device restarted |
 | `detect()` | `detect` | starts a meter detection on the device, at most 3 min |
@@ -76,6 +80,32 @@ Many send no power until they are unlocked with their PIN; then `ProfileValues.r
 Firmware that predates the list raises `FirmwareTooOld` without a request to the endpoint: the client reads the
 capabilities of the firmware (`gridyard.cap` in `proto-ver`) with every new session.
 `DeviceSession.supports(capability)` returns if the firmware has one.
+
+### Custom profiles
+
+For a meter without a profile in the catalog. The device keeps one custom profile; it stays stored while another
+profile is active, and `set_profile()` with its ID selects it again.
+
+```python
+if await client.supports_custom_profiles():
+    telegram = (
+        await client.telegram()
+    )  # from the active profile or the latest detection
+    if telegram is not None and not telegram.locked:
+        values = [value for value, code in telegram.suggestions]
+        await client.set_custom_profile(
+            telegram.definition("Meter in the cellar", values)
+        )
+```
+
+- `Telegram.suggestions` holds the codes whose meaning is clear from the OBIS standard, each as a `ProfileValue` with
+  its `TelegramCode`. Codes of the manufacturer, past billing periods and codes with an unexpected unit are only in
+  `Telegram.codes`. To read them, make a `ProfileValue` yourself.
+- `Telegram.definition(model, values)` takes at most 16 values (`PROFILE_VALUES_MAX`). Meter readings become required
+  values, so a record without them is `PARTIAL`; power does not, since many meters hide it until the PIN is entered.
+- `telegram.locked`: the telegram is encrypted and the meter key is missing or wrong; set it with `set_meter_key()`.
+- The device checks the definition. A rejected one raises `ConfigInvalid` with `field`, such as `model` or
+  `values.3.obis`.
 
 `DeviceInfo.wifi_ssid` is the name of the Wi-Fi stored on the device, `None` without one and from firmware that
 predates it. Bytes that are not valid UTF-8 and control characters arrive as U+FFFD. The library does not log it.
