@@ -238,6 +238,18 @@ async def test_uses_local_password(
     assert device.logins == 0
 
 
+async def test_uses_local_password_changes(
+    device: FakeDevice, make_session: Callable[..., DeviceSession]
+) -> None:
+    """Test the device is asked again as long as there is no session."""
+    session = make_session(None)
+    assert not await session.uses_local_password()
+
+    device.set_local_password(PHRASE)
+
+    assert await session.uses_local_password()
+
+
 async def test_uses_local_password_unreachable(
     websession: aiohttp.ClientSession, unused_tcp_port: int
 ) -> None:

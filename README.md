@@ -41,7 +41,7 @@ asyncio.run(main(input("Setup code: ")))
 | `set_profile(id)` | `profile` | returns once the device restarted with the profile |
 | `telegram()` | `codes` | `Telegram`: all codes the meter sends, with unit and value; `None` before the first telegram |
 | `custom_profile()` | `custom-profile` | `CustomProfile` (`id`, `model`) stored on the device, or `None` |
-| `set_custom_profile(definition)` | `custom-profile` | stores and selects a custom profile; returns it once the device reads with it |
+| `set_custom_profile(definition, replaces=…)` | `custom-profile` | stores and selects a custom profile; returns it once the device reads with it. With `replaces`, the ID of the edited profile, `CustomProfileChanged` if the device stores another one |
 | `profile_definition(id)` | `profile-values` | `ProfileDefinition`: all that a profile reads and how, to edit the custom one |
 | `delete_custom_profile(id)` | `custom-profile` | returns once the device runs without it; `CustomProfileChanged` if it stores another one |
 | `remove_profile()` | `profile` with `-` | returns once the device runs without profile |
@@ -136,8 +136,14 @@ stored = await client.custom_profile()
 if stored is not None:
     definition = await client.profile_definition(stored.id)
     values = [value for value in definition.values if value.quantity != "voltage"]
-    await client.set_custom_profile(definition.edit(stored.model, values))
+    await client.set_custom_profile(
+        definition.edit(stored.model, values), replaces=stored.id
+    )
 ```
+
+With `replaces` a profile that someone else stored in the meantime stays: `CustomProfileChanged` says so, and nothing is
+sent. If `ProfileDefinition.reads_direction` is true, the meter sends its power without a sign and the direction as a
+bit; an edit without the total power drops that bit.
 
 `Telegram.find(value)` returns the code a value of a profile reads, `None` if the meter does not send it.
 

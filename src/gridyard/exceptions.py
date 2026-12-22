@@ -54,7 +54,7 @@ class FirmwareTooOld(GridyardError):
 
 
 class CustomProfileChanged(GridyardError):
-    """The device stores another custom profile than the one to delete."""
+    """The device stores another custom profile than the one to change."""
 
 
 class UpdateFellBack(GridyardError):

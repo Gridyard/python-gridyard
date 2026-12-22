@@ -183,14 +183,21 @@ class GridyardClient:
         """Read which custom profile the device stores, None without one."""
         return _custom_profile(await self._json("custom-profile", {}))
 
-    async def set_custom_profile(self, definition: dict[str, Any]) -> CustomProfile:
+    async def set_custom_profile(
+        self, definition: dict[str, Any], *, replaces: str | None = None
+    ) -> CustomProfile:
         """Store a custom profile and select it; return once the device reads with it.
 
         Telegram.definition() makes the definition of a new profile,
         ProfileDefinition.edit() that of a changed one. It replaces the custom profile
         the device had. A rejected one raises ConfigInvalid with the field.
+
+        replaces is the ID of the profile that was edited. If the device stores another
+        one or none by now, CustomProfileChanged says so and nothing is sent.
         """
         state = await self.state()
+        if replaces is not None:
+            _check_stored(await self.custom_profile(), replaces)
         # A lost answer is not sent again: the restart shows that the device took it.
         with contextlib.suppress(SessionLost):
             response = await self._json(
@@ -216,9 +223,7 @@ class GridyardClient:
         stored = await self.custom_profile()
         if stored is None:
             return
-        if stored.id != profile_id:
-            msg = f"custom-profile: the device stores {stored.id}, not {profile_id}"
-            raise CustomProfileChanged(msg)
+        _check_stored(stored, profile_id)
         with contextlib.suppress(SessionLost):
             await self._json("custom-profile", {"definition": None}, idempotent=False)
         if state.profile_id == stored.id:
@@ -476,6 +481,14 @@ def _custom_profile(response: dict[str, Any]) -> CustomProfile | None:
     with invalid_response("custom-profile"):
         stored = response["custom_profile"]
         return None if stored is None else CustomProfile.from_json(stored)
+
+
+def _check_stored(stored: CustomProfile | None, profile_id: str) -> None:
+    """Raise CustomProfileChanged if the device stores another custom profile."""
+    if stored is None or stored.id != profile_id:
+        found = "none" if stored is None else stored.id
+        msg = f"custom-profile: the device stores {found}, not {profile_id}"
+        raise CustomProfileChanged(msg)
 
 
 def _json_response(endpoint: str, raw: bytes) -> dict[str, Any]:

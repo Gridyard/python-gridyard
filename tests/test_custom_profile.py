@@ -490,6 +490,36 @@ async def test_delete_other_custom_profile(
     assert store.definitions == []
 
 
+async def test_set_custom_profile_replaces(
+    gridyard_client: GridyardClient, store: ProfileStore
+) -> None:
+    """Test an edit replaces the profile it started from."""
+    await gridyard_client.set_custom_profile({"model": "Keller"})
+
+    stored = await gridyard_client.set_custom_profile(
+        {"model": "Garage"}, replaces=CUSTOM
+    )
+
+    assert stored == CustomProfile(CUSTOM, "Garage")
+    assert len(store.definitions) == 2
+
+
+@pytest.mark.parametrize(
+    "stored", [{"id": "custom-0123456789abcdef", "model": "Garage"}, None]
+)
+async def test_set_custom_profile_changed_meanwhile(
+    gridyard_client: GridyardClient, store: ProfileStore, stored: dict[str, str] | None
+) -> None:
+    """Test an edit neither overwrites another profile nor restores a deleted one."""
+    store.stored = stored
+
+    with pytest.raises(CustomProfileChanged):
+        await gridyard_client.set_custom_profile({"model": "Keller"}, replaces=CUSTOM)
+
+    assert store.definitions == []
+    assert store.stored == stored
+
+
 async def test_delete_custom_profile_waits_for_restart(
     gridyard_client: GridyardClient, device: FakeDevice, store: ProfileStore
 ) -> None:
@@ -642,6 +672,17 @@ def test_edit_direction(case: tuple[ProfileValue, bool]) -> None:
 
     assert ("quirks" in profile.edit("Neu", profile.values)) is kept
     assert "quirks" in profile.reading
+
+
+@pytest.mark.parametrize(
+    ("quirks", "expected"),
+    [(READING["quirks"], True), ({"other": 1}, False), (None, False)],
+)
+def test_reads_direction(quirks: dict[str, Any] | None, *, expected: bool) -> None:
+    """Test only the direction bit means that the power comes without a sign."""
+    reading = {"family": "sml"} if quirks is None else {**READING, "quirks": quirks}
+
+    assert stored_profile(reading).reads_direction is expected
 
 
 # Value a profile reads, family, code of the meter, and whether the device takes it.

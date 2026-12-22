@@ -755,6 +755,14 @@ class ProfileDefinition:
         """Return how often the device asks the meter, 0 if it sends by itself."""
         return int(self.reading.get("request", {}).get("interval_s", 0))
 
+    @property
+    def reads_direction(self) -> bool:
+        """Return if the sign of the total power comes from a direction bit.
+
+        The meter then sends the power without a sign, also in Telegram.
+        """
+        return "direction" in self.reading.get("quirks", {})
+
     def edit(self, model: str, values: Sequence[ProfileValue]) -> dict[str, Any]:
         """Return the definition with this name and these values.
 
