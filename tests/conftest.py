@@ -50,9 +50,14 @@ def make_session(
 ) -> Callable[..., DeviceSession]:
     """Return a factory for sessions with the fake device."""
 
-    def make(setup_code: str = SETUP_CODE) -> DeviceSession:
+    def make(setup_code: str | None = SETUP_CODE, **passwords: str) -> DeviceSession:
         return DeviceSession(
-            websession, server.host, setup_code, port=server.port, timeout=TIMEOUT_S
+            websession,
+            server.host,
+            setup_code,
+            port=server.port,
+            timeout=TIMEOUT_S,
+            **passwords,
         )
 
     return make

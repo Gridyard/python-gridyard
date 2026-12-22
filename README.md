@@ -32,7 +32,8 @@ asyncio.run(main(input("Setup code: ")))
 
 | Method | Endpoint | Result |
 | --- | --- | --- |
-| `connect()` | `proto-ver`, `prov-session` | checks reachability, setup code and API version |
+| `connect()` | `proto-ver`, `prov-session` | checks reachability, password and API version |
+| `uses_local_password()` | `proto-ver` | whether the device takes a local password instead of the setup code; needs no login |
 | `device_info()` | `device-info` | `DeviceInfo` |
 | `state()` | `state` | `State` with the latest `Record`; values are `Decimal`, never `float` |
 | `profiles()` | `profiles` | `Catalog`, read page by page |
@@ -64,6 +65,15 @@ The login has two steps, and each fails for its own reason:
 - `InvalidAuth`: the device refused the second step. The code is wrong, or another client started a login at the same
   moment. With a code the user just typed, report it at once. With one that worked before, try again a few times with
   growing waits; each failure doubles the pause of the device.
+
+Newer firmware can have a local password, which then replaces the setup code. `GridyardClient(websession, host,
+setup_code, local_password=…)` takes both, either can be `None`, and the client sends the one the device asks for. If
+that one is missing, it raises `LocalPasswordRequired` or `SetupCodeRequired` (both `InvalidAuth`) without a login, so
+ask the user at once. What the device says about this is not authenticated: use it only to choose the question.
+`local_password_valid()` checks a typed password; send it unchanged.
+
+A local password is not unique like a setup code. If the address of a device can change, compare `device_id` with the
+expected one after the login: another device can have the same password.
 
 `Record.power` is the total power in W, positive for import, as a `Value` of `power` without tariff and phase. For a
 meter that sends no `power` it is derived, in this order:
@@ -155,7 +165,7 @@ variant raises `CannotConnect` (404). `fetch_image()` downloads the image and ch
 to a device. A release fits a device only if its `variant` equals the one the device reports in `DeviceInfo` and
 `State`; a device that reports no variant gets no release, so do not call `fetch_release()` for it.
 
-To check a device from the command line, put the setup code in a file and run:
+To check a device from the command line, put the setup code, or the local password if it has one, in a file and run:
 
 ```sh
 gridyard-check --host 192.0.2.10 --code-file setup-code.txt

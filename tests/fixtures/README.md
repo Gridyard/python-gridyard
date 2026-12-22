@@ -6,6 +6,7 @@ Examples from the gridyard local API contract, version `api` 1 (planning reposit
 | File | Endpoint |
 | --- | --- |
 | `proto-ver.local.response.json` | `proto-ver` of the local API |
+| `proto-ver.local-password.response.json` | `proto-ver` of a device with a local password |
 | `device-info.response.json` | `device-info` |
 | `profiles.response.json` | `profiles`, first page |
 | `profile-values.response.json` | `profile-values`, the only page |

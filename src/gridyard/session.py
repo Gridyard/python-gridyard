@@ -9,6 +9,7 @@ import asyncio
 import json
 from collections.abc import AsyncIterable
 from http import HTTPStatus
+from typing import NamedTuple
 
 import aiohttp
 from cryptography.exceptions import InvalidTag
@@ -21,8 +22,10 @@ from .exceptions import (
     FirmwareTooOld,
     GridyardError,
     InvalidAuth,
+    LocalPasswordRequired,
     LoginPaused,
     SessionLost,
+    SetupCodeRequired,
     invalid_response,
 )
 from .security2 import Security2
@@ -31,6 +34,9 @@ USERNAME = "wifiprov"
 SECURITY_SCHEME = 2
 # Version of the local API in proto-ver (gridyard.ver), as text.
 API_VERSION = "1"
+# Value of gridyard.auth in proto-ver; without it the setup code is the password.
+AUTH_LOCAL = "local_password"
+LOCAL_PASSWORD_LENGTH = range(10, 65)
 REQUEST_TIMEOUT_S = 10.0
 # Headers of esp_prov's HTTP transport (network_provisioning 1.3.1,
 # tool/esp_prov/transport/transport_http.py).
@@ -38,6 +44,28 @@ HEADERS = {
     "Content-Type": "application/x-www-form-urlencoded",
     "Accept": "text/plain",
 }
+
+
+def local_password_valid(password: str) -> bool:
+    """Return if the device can have this local password.
+
+    It takes 10 to 64 printable ASCII characters without spaces at the ends. Send it as
+    typed: case, spaces and hyphens count, unlike in a setup code.
+    """
+    return (
+        len(password) in LOCAL_PASSWORD_LENGTH
+        and password.isascii()
+        and password.isprintable()
+        and password == password.strip()
+    )
+
+
+class _Versions(NamedTuple):
+    """What proto-ver says, without encryption and before the login."""
+
+    patch_version: int
+    capabilities: frozenset[str]
+    local_password: bool
 
 
 class _TransportError(Exception):
@@ -61,16 +89,21 @@ class DeviceSession:
     and after a failure the session is set up again.
     """
 
-    def __init__(
+    def __init__(  # noqa: PLR0913 - two passwords, one of them optional
         self,
         websession: aiohttp.ClientSession,
         host: str,
-        setup_code: str,
+        setup_code: str | None,
         *,
+        local_password: str | None = None,
         port: int = 80,
         timeout: float = REQUEST_TIMEOUT_S,
     ) -> None:
         """Prepare a session; nothing is sent before connect() or request().
+
+        The device says whether it takes the setup code or a local password. Pass what
+        is known: if the needed one is missing, the login raises SetupCodeRequired or
+        LocalPasswordRequired without trying the other.
 
         The websession must use aiohttp.DummyCookieJar: the session sends the device
         cookie itself, and a cookie jar would replace that header with a stored
@@ -82,11 +115,12 @@ class DeviceSession:
         self._websession = websession
         self._base_url = URL.build(scheme="http", host=host, port=port)
         self._setup_code = setup_code
+        self._local_password = local_password
         self._timeout = aiohttp.ClientTimeout(total=timeout)
         self._lock = asyncio.Lock()
         self._cookie: str | None = None
         self._security: Security2 | None = None
-        self._capabilities: frozenset[str] = frozenset()
+        self._versions: _Versions | None = None
 
     async def connect(self) -> None:
         """Set up a new session with the device."""
@@ -103,7 +137,18 @@ class DeviceSession:
         async with self._lock:
             if self._security is None:
                 await self._connect()
-            return capability in self._capabilities
+            return capability in self._versions.capabilities
+
+    async def uses_local_password(self) -> bool:
+        """Ask the device if it takes its local password instead of the setup code.
+
+        Needs no login. The answer is not authenticated: use it to choose what to ask
+        the user for, never as proof of anything.
+        """
+        async with self._lock:
+            if self._security is None:
+                await self._read_versions()
+            return self._versions.local_password
 
     async def request(
         self, endpoint: str, data: bytes, *, idempotent: bool = True
@@ -157,22 +202,36 @@ class DeviceSession:
                 msg = f"{endpoint}: {type(err).__name__}: {err}"
                 raise CannotConnect(msg) from err
 
-    async def _connect(self) -> None:
+    async def _read_versions(self) -> _Versions:
         self._cookie = None
         self._security = None
         try:
-            versions = await self._post("proto-ver", b"---")
+            response = await self._post("proto-ver", b"---")
         except _TransportError as err:
             raise CannotConnect(str(err)) from err
-        patch_version, self._capabilities = _check_versions(versions)
-        security = Security2(patch_version, USERNAME, self._setup_code, verbose=False)
+        self._versions = _check_versions(response)
+        return self._versions
+
+    async def _connect(self) -> None:
+        versions = await self._read_versions()
+        if versions.local_password:
+            password = self._local_password
+            if password is None:
+                msg = "the device takes its local password, not the setup code"
+                raise LocalPasswordRequired(msg)
+        else:
+            password = self._setup_code
+            if password is None:
+                msg = "the device has no local password and takes the setup code"
+                raise SetupCodeRequired(msg)
+        security = Security2(versions.patch_version, USERNAME, password, verbose=False)
 
         # SRP6a takes tens of milliseconds on a laptop and longer on small hosts.
         command0 = await asyncio.to_thread(security.security_session, None)
         try:
             response0 = await self._post("prov-session", command0.encode("latin-1"))
         except _ConnectionClosed as err:
-            # No proof was sent yet, so this says nothing about the setup code.
+            # No proof was sent yet, so this says nothing about the password.
             msg = f"device takes no login right now: {err}"
             raise LoginPaused(msg) from err
         except _TransportError as err:
@@ -189,7 +248,7 @@ class DeviceSession:
             response1 = await self._post("prov-session", command1.encode("latin-1"))
         except _ConnectionClosed as err:
             # The client proof does not match, or another login came in between.
-            msg = f"device rejected the setup code: {err}"
+            msg = f"device rejected the login: {err}"
             raise InvalidAuth(msg) from err
         except _TransportError as err:
             raise CannotConnect(str(err)) from err
@@ -199,7 +258,7 @@ class DeviceSession:
                 security.security_session, response1.decode("latin-1")
             )
         except (DecodeError, RuntimeError) as err:
-            msg = f"device did not prove that it knows the setup code: {err}"
+            msg = f"device did not prove that it knows the password: {err}"
             raise InvalidAuth(msg) from err
         self._security = security
 
@@ -259,17 +318,17 @@ def _closed_by_device(err: Exception) -> bool:
     ) and not isinstance(err, aiohttp.ClientConnectorError)
 
 
-def _check_versions(response: bytes) -> tuple[int, frozenset[str]]:
+def _check_versions(response: bytes) -> _Versions:
     """Check API and security scheme in a proto-ver response.
 
-    Return sec_patch_ver and the capabilities. Firmware before the local API
-    contract has no gridyard entry and no local API.
+    Firmware before the local API contract has no gridyard entry and no local API.
     """
     with invalid_response("proto-ver"):
         versions = json.loads(response)
         gridyard = versions.get("gridyard", {})
         api_version = gridyard.get("ver")
         capabilities = frozenset(gridyard.get("cap") or ())
+        local_password = gridyard.get("auth") == AUTH_LOCAL
         security_scheme = versions["prov"]["sec_ver"]
         patch_version = versions["prov"]["sec_patch_ver"]
     if api_version != API_VERSION:
@@ -280,4 +339,4 @@ def _check_versions(response: bytes) -> tuple[int, frozenset[str]]:
             f"device uses security scheme {security_scheme}, expected {SECURITY_SCHEME}"
         )
         raise GridyardError(msg)
-    return patch_version, capabilities
+    return _Versions(patch_version, capabilities, local_password)

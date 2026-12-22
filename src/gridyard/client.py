@@ -62,7 +62,7 @@ DETECT_TIMEOUT_S = 200.0
 # A list that changes while it is read page by page is read again from the start.
 PAGED_ATTEMPTS = 3
 # Errors that do not end the wait for a device that restarts, detects or updates. The
-# setup code worked right before, so another client caused a rejected login; the pause
+# password worked right before, so another client caused a rejected login; the pause
 # of the device after each one spaces the next attempts.
 WAIT_ERRORS = (CannotConnect, InvalidAuth, SessionLost)
 
@@ -70,23 +70,37 @@ WAIT_ERRORS = (CannotConnect, InvalidAuth, SessionLost)
 class GridyardClient:
     """Read and configure one device over its local API."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913 - as DeviceSession
         self,
         websession: aiohttp.ClientSession,
         host: str,
-        setup_code: str,
+        setup_code: str | None,
         *,
+        local_password: str | None = None,
         port: int = 80,
         timeout: float = REQUEST_TIMEOUT_S,
     ) -> None:
-        """Prepare the client; see DeviceSession for the websession."""
+        """Prepare the client; see DeviceSession for websession and passwords."""
         self._session = DeviceSession(
-            websession, host, setup_code, port=port, timeout=timeout
+            websession,
+            host,
+            setup_code,
+            local_password=local_password,
+            port=port,
+            timeout=timeout,
         )
 
     async def connect(self) -> None:
-        """Set up the session: checks reachability, setup code and API version."""
+        """Set up the session: checks reachability, password and API version."""
         await self._session.connect()
+
+    async def uses_local_password(self) -> bool:
+        """Ask the device if it takes its local password instead of the setup code.
+
+        Needs no login. The answer is not authenticated: use it to choose what to ask
+        the user for, never as proof of anything.
+        """
+        return await self._session.uses_local_password()
 
     async def device_info(self) -> DeviceInfo:
         """Read device-info."""

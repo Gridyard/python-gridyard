@@ -12,9 +12,11 @@ from .exceptions import (
     FirmwareTooOld,
     GridyardError,
     InvalidAuth,
+    LocalPasswordRequired,
     LoginPaused,
     ProfileUnknown,
     SessionLost,
+    SetupCodeRequired,
     StorageFailed,
     UpdateFailed,
     UpdateFellBack,
@@ -48,7 +50,7 @@ from .models import (
     Value,
     custom_model_valid,
 )
-from .session import DeviceSession
+from .session import DeviceSession, local_password_valid
 
 __all__ = [
     "API",
@@ -76,6 +78,7 @@ __all__ = [
     "GridyardClient",
     "GridyardError",
     "InvalidAuth",
+    "LocalPasswordRequired",
     "LoginPaused",
     "MeterHint",
     "Profile",
@@ -88,6 +91,7 @@ __all__ = [
     "Rollback",
     "RollbackReason",
     "SessionLost",
+    "SetupCodeRequired",
     "State",
     "StorageFailed",
     "Telegram",
@@ -99,4 +103,5 @@ __all__ = [
     "custom_model_valid",
     "fetch_image",
     "fetch_release",
+    "local_password_valid",
 ]

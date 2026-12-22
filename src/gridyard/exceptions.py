@@ -29,6 +29,22 @@ class InvalidAuth(GridyardError):
     """
 
 
+class LocalPasswordRequired(InvalidAuth):
+    """The device has a local password and the client does not know it.
+
+    The setup code from the label does not open the local API then. No login was tried,
+    so nothing is wrong with the setup code, and the device does not pause logins.
+    """
+
+
+class SetupCodeRequired(InvalidAuth):
+    """The device has no local password and the client does not know the setup code.
+
+    Someone deleted the password, or older firmware runs that does not know it. No login
+    was tried.
+    """
+
+
 class SessionLost(GridyardError):
     """The session broke during a request and the request was not completed."""
 
