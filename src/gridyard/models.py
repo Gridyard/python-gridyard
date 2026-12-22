@@ -643,12 +643,14 @@ class Telegram:
         """Return the values a profile can read, each with its code.
 
         A quantity with the same tariff and phase counts once, as in a profile;
-        a code without *F wins, since *0 can also be a past billing period.
+        a code without *F wins, since *0 can also be a past billing period. A code that
+        the device would not read, because another one before it matches too, is left
+        out: its reading would not be that of the profile.
         """
         found: dict[tuple[str, int, int], tuple[ProfileValue, TelegramCode]] = {}
         for code in sorted(self.codes, key=lambda code: "*" in (code.obis or "")):
             value = code.suggestion
-            if value is not None:
+            if value is not None and self.find(value) is code:
                 key = (value.quantity, value.tariff, value.phase)
                 found.setdefault(key, (value, code))
         return tuple(found.values())
@@ -667,18 +669,22 @@ class Telegram:
     def find(self, value: ProfileValue) -> TelegramCode | None:
         """Return the code a profile reads for value, None if there is none.
 
-        Codes match as on the device: one without A-B: fits any, and DLMS ignores F. The
-        first match counts, and only if its unit fits the quantity.
+        Codes match as on the device: one without A-B: fits any, and only IEC 62056-21
+        compares F. The first match counts, and only if its unit fits the quantity; DLMS
+        also takes a value that comes without unit.
         """
         for code in self.codes:
             if value.obis is None or code.obis is None:
                 if value.obis == code.obis and value.position == code.position:
                     return code
             elif self._same_code(value.obis, code.obis):
-                known = value.quantity in UNITS
-                fits = not known or code.unit == UNITS[value.quantity]
-                return code if fits else None
+                return code if self._unit_fits(value, code) else None
         return None
+
+    def _unit_fits(self, value: ProfileValue, code: TelegramCode) -> bool:
+        if value.quantity not in UNITS or (self.family == "dlms" and code.unit is None):
+            return True
+        return code.unit == UNITS[value.quantity]
 
     def _same_code(self, wanted: str, sent: str) -> bool:
         medium, code, group_f = _obis_groups(wanted)
@@ -686,7 +692,7 @@ class Telegram:
         return (
             code == sent_code
             and (medium is None or sent_medium is None or medium == sent_medium)
-            and (self.family == "dlms" or group_f == sent_f)
+            and (self.family != "iec62056-21" or group_f == sent_f)
         )
 
     def definition(self, model: str, values: Sequence[ProfileValue]) -> dict[str, Any]:
