@@ -495,6 +495,8 @@ _OBIS = re.compile(r"(?:1-\d+:)?(\d+)\.(\d+)\.(\d+)(?:\*0)?", re.ASCII)
 _OBIS_NONE = 255
 # A profile does not read a value with a larger exponent; codes can have one.
 _EXPONENT_MAX = 9
+# Units the device does not know from a meter with IEC 62056-21.
+_NOT_IN_IEC = frozenset({"°", "°C"})
 _OBIS_PHASE_STEP = 20
 _LINES_MAX = 3
 _TARIFF_MAX = 9
@@ -519,6 +521,26 @@ def custom_model_valid(model: str) -> bool:
         0 < len(model.encode()) <= _MODEL_BYTES_MAX
         and _MODEL_FORBIDDEN.search(model) is None
     )
+
+
+# A meter number (DIN 43863-5: medium, three letters, ten digits) or a serial number.
+_METER_NUMBER = re.compile(
+    r"\d\s?[A-Za-z]{3}\s?(?:\d\s?){10}|(?:\d[\s.-]?){8}", re.ASCII
+)
+# Fields of a definition in a proposal. The name is missing: the user chose it freely.
+_PROPOSED = ("family", "serial", "request", "encrypted")
+# Groups C with a measured value, as the device tells them apart; the others can carry
+# the meter number.
+_MEASURED_MAX = 92
+_NOT_MEASURED = 42
+
+
+def proposal_name_valid(name: str) -> bool:
+    """Return if name can be the manufacturer or model of a proposed meter.
+
+    As for a custom profile, and without anything that looks like a meter number.
+    """
+    return custom_model_valid(name) and _METER_NUMBER.search(name) is None
 
 
 def _obis_groups(obis: str) -> tuple[tuple[str, ...] | None, tuple[int, ...], int]:
@@ -579,6 +601,24 @@ class TelegramCode:
             value=Decimal(data["m"]).scaleb(data["e"]),
             status=int(data["status"], 16) if "status" in data else None,
         )
+
+    @property
+    def measured(self) -> bool:
+        """Return if the code stands for a measured value, not for a meter number."""
+        if self.obis is None:
+            return True
+        group_c = _obis_groups(self.obis)[1][0]
+        return 1 <= group_c <= _MEASURED_MAX and group_c != _NOT_MEASURED
+
+    def to_proposal(self) -> dict[str, Any]:
+        """Return the code for a proposal: no reading and no status word."""
+        fields = {
+            "obis": self.obis,
+            "position": self.position,
+            "unit": self.unit,
+            "e": self.value.as_tuple().exponent or None,
+        }
+        return {name: field for name, field in fields.items() if field is not None}
 
     @property
     def suggestion(self) -> ProfileValue | None:
@@ -730,6 +770,8 @@ class Telegram:
     def _readable(self, value: ProfileValue, code: TelegramCode) -> bool:
         if abs(code.value.as_tuple().exponent) > _EXPONENT_MAX:
             return False
+        if self.family == "iec62056-21" and UNITS.get(value.quantity) in _NOT_IN_IEC:
+            return False
         if value.quantity not in UNITS or (self.family == "dlms" and code.unit is None):
             return True
         return code.unit == UNITS[value.quantity]
@@ -820,6 +862,8 @@ def compare_power_sign(
 
 # Fields of a profile-values page that do not belong to the definition.
 _PAGE_FIELDS = frozenset({"api", "profile", "total", "offset", "values"})
+# Version of the format of a proposal.
+_PROPOSAL_SCHEMA = 1
 # The value whose sign quirks.direction sets.
 _DIRECTED = ("power", 0, 0)
 
@@ -895,6 +939,45 @@ class ProfileDefinition:
         if quirks:
             reading["quirks"] = quirks
         return {**reading, "model": model, "values": _values_json(values, self.values)}
+
+    def missing(self, telegram: Telegram | None) -> list[str]:
+        """Return the codes the profile reads and telegram lacks, as OBIS or #position.
+
+        A proposal needs all of them, also the one with the direction bit.
+        """
+        lacking = [
+            value.obis or f"#{value.position}"
+            for value in self.values
+            if telegram is None or telegram.find(value) is None
+        ]
+        direction = self.reading.get("quirks", {}).get("direction")
+        if direction is not None and (
+            telegram is None or telegram.status(direction["status"]) is None
+        ):
+            lacking.append(direction["status"])
+        return list(dict.fromkeys(lacking))
+
+    def proposal(
+        self, manufacturer: str, model: str, telegram: Telegram
+    ) -> dict[str, Any]:
+        """Return the profile as a proposal for the catalog of the firmware.
+
+        It has how the meter is read and which codes it sends, but no reading, no meter
+        number, no device and not the name the user gave the profile. manufacturer and
+        model are those on the type plate; check them with proposal_name_valid().
+        """
+        definition = {k: self.reading[k] for k in _PROPOSED if k in self.reading}
+        direction = self.reading.get("quirks", {}).get("direction")
+        if direction is not None:
+            definition["quirks"] = {"direction": direction}
+        definition["values"] = [value.to_json() for value in self.values]
+        return {
+            "schema": _PROPOSAL_SCHEMA,
+            "manufacturer": " ".join(manufacturer.split()),
+            "model": " ".join(model.split()),
+            "definition": definition,
+            "codes": [code.to_proposal() for code in telegram.codes if code.measured],
+        }
 
 
 @dataclass(frozen=True, slots=True)

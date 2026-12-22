@@ -172,6 +172,16 @@ if sign.direction is not None:
 - `Telegram.from_detection`: the telegram of a detection stays the same until the next one. Store the profile first,
   then compare: from then on each telegram is new.
 
+#### Propose a meter for the catalog
+
+`definition.proposal(manufacturer, model, telegram)` returns the profile as JSON for the catalog of the firmware, so that
+the device recognizes the same meter for others. It holds how the meter is read and the codes it sends with unit and
+exponent: no readings, no status words, no meter number, nothing about the device and not the name of the profile. The
+library sends it nowhere; show it to the user first.
+
+- `definition.missing(telegram)` lists the codes the profile reads and the telegram lacks. A proposal needs all of them.
+- `proposal_name_valid()` checks manufacturer and model from the type plate and rejects what looks like a meter number.
+
 `DeviceInfo.wifi_ssid` is the name of the Wi-Fi stored on the device, `None` without one and from firmware that
 predates it. Bytes that are not valid UTF-8 and control characters arrive as U+FFFD. The library does not log it.
 

@@ -26,6 +26,7 @@ from gridyard import (
     client,
     compare_power_sign,
     custom_model_valid,
+    proposal_name_valid,
 )
 
 from .conftest import SETUP_CODE, TIMEOUT_S, load_fixture
@@ -817,6 +818,116 @@ def test_power_with_direction() -> None:
     # The first code with a status word counts, also behind one without.
     assert sample(0x904).status("1.8.0") == 0x904
     assert sample(0x904).status("1-0:2.8.0") is None
+
+
+def proposed_telegram() -> Telegram:
+    """Return a telegram with readings, status words and a meter number."""
+    return telegram(
+        codes=(
+            TelegramCode("1-0:96.1.0", None, None, Decimal(12345678)),
+            TelegramCode("1-0:0.0.9", None, None, Decimal(87654321)),
+            TelegramCode("1-0:42.0.0", None, None, Decimal(11223344)),
+            TelegramCode("1-0:1.8.0", None, "Wh", Decimal("98765.4"), 0x10904),
+            TelegramCode("1-0:16.7.0", None, "W", Decimal(4711)),
+            TelegramCode("1-0:92.7.0", None, "#255", Decimal(33).scaleb(2)),
+        )
+    )
+
+
+def test_proposal() -> None:
+    """Test a proposal has what is read and how, and nothing about the household."""
+    reading = {
+        **READING,
+        "quirks": {**READING["quirks"], "newer": "4711"},
+        "model": "Keller Lorenz",
+        "newer": 1,
+    }
+
+    proposal = stored_profile(reading, POWER).proposal(
+        " Holley ", "DTZ  541", proposed_telegram()
+    )
+
+    assert proposal == {
+        "schema": 1,
+        "manufacturer": "Holley",
+        "model": "DTZ 541",
+        "definition": {
+            **READING,
+            "values": [
+                {"quantity": "energy_import", "required": True, "obis": "1-0:1.8.0"},
+                {"quantity": "power", "obis": "1-0:16.7.0"},
+            ],
+        },
+        "codes": [
+            {"obis": "1-0:1.8.0", "unit": "Wh", "e": -1},
+            {"obis": "1-0:16.7.0", "unit": "W"},
+            {"obis": "1-0:92.7.0", "unit": "#255", "e": 2},
+        ],
+    }
+
+
+def test_proposal_without_codes() -> None:
+    """Test a meter that sends values only by position, with request and encryption."""
+    reading = {
+        "family": "dlms",
+        "serial": {"baud": 9600},
+        "request": {"interval_s": 30},
+        "encrypted": True,
+    }
+    value = ProfileValue("energy_import", 0, 0, required=True, position=3)
+    profile = ProfileDefinition(CUSTOM, reading, (value,))
+    source = telegram(family="dlms", codes=(TelegramCode(None, 3, None, Decimal(5)),))
+
+    proposal = profile.proposal("Iskra", "AM550", source)
+
+    assert profile.missing(source) == []
+    assert proposal["definition"] == {
+        **reading,
+        "values": [{"quantity": "energy_import", "required": True, "position": 3}],
+    }
+    assert proposal["codes"] == [{"position": 3}]
+
+
+def test_missing() -> None:
+    """Test what the telegram lacks: a value, and the status word of the direction."""
+    profile = stored_profile(READING, POWER)
+    position = ProfileValue("voltage", 0, 1, required=False, position=7)
+
+    assert profile.missing(sample(0x104)) == []
+    assert profile.missing(sample(None)) == ["1-0:1.8.0"]
+    assert profile.missing(telegram("1-0:1.8.0")) == ["1-0:16.7.0", "1-0:1.8.0"]
+    assert profile.missing(None) == ["1-0:1.8.0", "1-0:16.7.0"]
+    assert stored_profile({"family": "sml"}, position).missing(sample(None)) == ["#7"]
+
+
+@pytest.mark.parametrize(
+    ("name", "valid"),
+    [
+        ("Landis+Gyr", True),
+        ("LK13BE803319", True),
+        ("Zähler MT 631-D1", True),
+        ("", False),
+        ("1EMH0012345678", False),
+        ("1 emh00 1234 5678", False),
+        ("DTZ541 12345678", False),
+        ("Nr. 1234-5678", False),
+        ("0123456789abcdef0123456789ABCDEF", False),
+        ("a\nb", False),
+    ],
+)
+def test_proposal_name(name: str, *, valid: bool) -> None:
+    """Test names from the type plate, and the meter number next to them."""
+    assert proposal_name_valid(name) is valid
+
+
+def test_angle_not_in_iec() -> None:
+    """Test an angle is only offered where the device can read its unit."""
+    angle = (TelegramCode("1-0:81.7.4", None, "°", Decimal(12)),)
+
+    assert [value.quantity for value in suggested(telegram(codes=angle))] == [
+        "phase_angle"
+    ]
+    assert suggested(telegram(codes=angle, family="iec62056-21")) == []
 
 
 # Value a profile reads, family, code of the meter, and whether the device takes it.

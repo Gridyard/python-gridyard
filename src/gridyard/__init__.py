@@ -52,6 +52,7 @@ from .models import (
     Value,
     compare_power_sign,
     custom_model_valid,
+    proposal_name_valid,
 )
 from .session import DeviceSession, local_password_valid
 
@@ -110,4 +111,5 @@ __all__ = [
     "fetch_image",
     "fetch_release",
     "local_password_valid",
+    "proposal_name_valid",
 ]
