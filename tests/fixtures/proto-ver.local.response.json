@@ -1,7 +1,13 @@
 {
   "gridyard": {
     "ver": "1",
-    "cap": []
+    "cap": [
+      "profile-values",
+      "codes",
+      "custom-profile",
+      "ntp",
+      "local-password"
+    ]
   },
   "prov": {
     "ver": "netprov-v1.2",

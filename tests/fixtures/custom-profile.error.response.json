@@ -1,0 +1,7 @@
+{
+  "api": 1,
+  "error": "CONFIG_INVALID",
+  "retryable": false,
+  "retry_after_s": null,
+  "field": "values.3.obis"
+}

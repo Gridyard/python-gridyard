@@ -14,8 +14,35 @@ class CannotConnect(GridyardError):
     """The device cannot be reached or did not answer."""
 
 
+class LoginPaused(CannotConnect):
+    """The device takes no login right now, whatever the setup code; try again later.
+
+    After a failed login, also of another client, it pauses for 1 to 300 s.
+    """
+
+
 class InvalidAuth(GridyardError):
-    """The device rejected the setup code."""
+    """The device rejected the setup code.
+
+    A login also fails like this if another client starts one at the same moment. With
+    a code that worked before, try again a few times before asking the user for it.
+    """
+
+
+class LocalPasswordRequired(InvalidAuth):
+    """The device has a local password and the client does not know it.
+
+    The setup code from the label does not open the local API then. No login was tried,
+    so nothing is wrong with the setup code, and the device does not pause logins.
+    """
+
+
+class SetupCodeRequired(InvalidAuth):
+    """The device has no local password and the client does not know the setup code.
+
+    Someone deleted the password, or older firmware runs that does not know it. No login
+    was tried.
+    """
 
 
 class SessionLost(GridyardError):
@@ -24,6 +51,10 @@ class SessionLost(GridyardError):
 
 class FirmwareTooOld(GridyardError):
     """The firmware of the device predates the request; an update adds it."""
+
+
+class CustomProfileChanged(GridyardError):
+    """The device stores another custom profile than the one to change."""
 
 
 class UpdateFellBack(GridyardError):
@@ -52,11 +83,13 @@ class DeviceError(GridyardError):
         *,
         retryable: bool = False,
         retry_after_s: int | None = None,
+        field: str | None = None,
     ) -> None:
-        """Store the retry hints of the error response (JSON endpoints only)."""
+        """Store the details of the error response (JSON endpoints only)."""
         super().__init__(message)
         self.retryable = retryable
         self.retry_after_s = retry_after_s
+        self.field = field
 
 
 class ApiUnsupported(DeviceError):
@@ -66,7 +99,10 @@ class ApiUnsupported(DeviceError):
 
 
 class ConfigInvalid(DeviceError):
-    """A field is missing or has the wrong format."""
+    """A field is missing or has the wrong format.
+
+    field names it for a custom profile, such as serial.baud or values.3.obis.
+    """
 
     code = "CONFIG_INVALID"
 
@@ -128,11 +164,16 @@ def device_error(
     *,
     retryable: bool = False,
     retry_after_s: int | None = None,
+    field: str | None = None,
 ) -> DeviceError:
     """Return the exception for an error code; unknown codes give DeviceError."""
     error = DEVICE_ERRORS.get(code, DeviceError)
+    where = "" if field is None else f" ({field})"
     return error(
-        f"{endpoint}: {code}", retryable=retryable, retry_after_s=retry_after_s
+        f"{endpoint}: {code}{where}",
+        retryable=retryable,
+        retry_after_s=retry_after_s,
+        field=field,
     )
 
 

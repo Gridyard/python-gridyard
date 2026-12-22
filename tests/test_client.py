@@ -22,6 +22,8 @@ from gridyard import (
     GridyardError,
     MeterHint,
     ProfileUnknown,
+    ProfileValue,
+    ProfileValues,
     Quality,
     Record,
     Rollback,
@@ -99,12 +101,10 @@ def catalog_entries(count: int) -> list[dict]:
     return entries + synthetic
 
 
-def offsets(device: FakeDevice) -> list[int]:
-    """Return the offsets of all profiles requests the device got."""
+def offsets(device: FakeDevice, endpoint: str = "profiles") -> list[int]:
+    """Return the offsets of all requests for pages of endpoint the device got."""
     return [
-        json.loads(data)["offset"]
-        for name, data in device.applied
-        if name == "profiles"
+        json.loads(data)["offset"] for name, data in device.applied if name == endpoint
     ]
 
 
@@ -429,6 +429,250 @@ async def test_profiles_empty_page(
         await gridyard_client.profiles()
 
 
+def serve_profile_values(
+    device: FakeDevice, values: list[dict], page_size: int
+) -> None:
+    """Serve values as profile-values pages; device.profile_id can change."""
+    device.profile_id = "custom-7f4a2e00af0915a5"
+
+    def profile_values(data: bytes) -> bytes:
+        offset = json.loads(data)["offset"]
+        page = {
+            "api": 1,
+            "profile": device.profile_id,
+            "family": "sml",
+            "serial": {"baud": 9600, "format": "8N1"},
+            "total": len(values),
+            "offset": offset,
+            "values": values[offset : offset + page_size],
+        }
+        return json.dumps(page).encode()
+
+    device.endpoints["profile-values"] = profile_values
+
+
+async def test_profile_values(
+    gridyard_client: GridyardClient, device: FakeDevice
+) -> None:
+    """Test the contract example: total and phase, required and optional."""
+    device.endpoints["profile-values"] = answer(load_fixture("profile-values.response"))
+
+    assert await gridyard_client.profile_values() == ProfileValues(
+        profile_id="custom-7f4a2e00af0915a5",
+        values=(
+            ProfileValue("energy_import", 0, 0, required=True, obis="1-0:1.8.0"),
+            ProfileValue("energy_export", 0, 0, required=True, obis="1-0:2.8.0"),
+            ProfileValue("power", 0, 0, required=False, obis="1-0:16.7.0"),
+            ProfileValue("power", 0, 1, required=False, obis="1-0:36.7.0"),
+        ),
+    )
+    assert device.applied == [("profile-values", b'{"api":1,"offset":0}')]
+
+
+async def test_profile_values_reads_all_pages(
+    gridyard_client: GridyardClient, device: FakeDevice
+) -> None:
+    """Test 16 values, the most a profile has, over three pages, in order."""
+    values = [{"quantity": "energy_import", "tariff": t} for t in range(10)]
+    values += [{"quantity": "voltage", "phase": p} for p in (1, 2, 3)]
+    values += [{"quantity": "current", "phase": p} for p in (1, 2, 3)]
+    serve_profile_values(device, values, page_size=6)
+
+    read = await gridyard_client.profile_values()
+
+    assert [(v.quantity, v.tariff, v.phase) for v in read.values] == [
+        (v["quantity"], v.get("tariff", 0), v.get("phase", 0)) for v in values
+    ]
+    assert offsets(device, "profile-values") == [0, 6, 12]
+
+
+async def test_profile_values_restart_when_profile_changes(
+    gridyard_client: GridyardClient, device: FakeDevice
+) -> None:
+    """Test the list is read again when the profile changes between pages."""
+    values = [{"quantity": "voltage", "phase": p} for p in (1, 2, 3)]
+    serve_profile_values(device, values, page_size=2)
+    profile_values = device.endpoints["profile-values"]
+
+    def change_after_first_page(data: bytes) -> bytes:
+        response = profile_values(data)
+        device.profile_id = "sml-ebz-dd3"
+        device.endpoints["profile-values"] = profile_values
+        return response
+
+    device.endpoints["profile-values"] = change_after_first_page
+
+    read = await gridyard_client.profile_values()
+
+    assert read.profile_id == "sml-ebz-dd3"
+    assert len(read.values) == 3
+    assert offsets(device, "profile-values") == [0, 2, 0, 2]
+
+
+async def test_profile_values_keep_changing(
+    gridyard_client: GridyardClient, device: FakeDevice
+) -> None:
+    """Test a list that changes on every page ends with an error."""
+    serve_profile_values(device, [{"quantity": "power"}] * 2, page_size=1)
+    profile_values = device.endpoints["profile-values"]
+
+    def change_after_every_page(data: bytes) -> bytes:
+        response = profile_values(data)
+        device.profile_id += "x"
+        return response
+
+    device.endpoints["profile-values"] = change_after_every_page
+
+    with pytest.raises(GridyardError, match="profile changed while reading, 3 times"):
+        await gridyard_client.profile_values()
+
+
+async def test_profile_values_without_profile(
+    gridyard_client: GridyardClient, device: FakeDevice
+) -> None:
+    """Test a device without profile reads no values."""
+    device.endpoints["profile-values"] = answer(
+        {"api": 1, "profile": "", "total": 0, "offset": 0, "values": []}
+    )
+
+    values = await gridyard_client.profile_values()
+
+    assert values == ProfileValues(profile_id=None, values=())
+    assert not values.total_power
+    assert not values.reads_power
+
+
+async def test_profile_values_ignores_unknown(
+    gridyard_client: GridyardClient, device: FakeDevice
+) -> None:
+    """Test unknown quantities and fields are left out, as in a record."""
+    values = [{"quantity": "new_quantity"}, {"quantity": "power", "new_field": 1}]
+    serve_profile_values(device, values, page_size=2)
+
+    read = await gridyard_client.profile_values()
+
+    assert read.values == (ProfileValue("power", tariff=0, phase=0, required=False),)
+
+
+async def test_profile_values_malformed(
+    gridyard_client: GridyardClient, device: FakeDevice
+) -> None:
+    """Test a value without quantity is an error, not a missing sensor."""
+    serve_profile_values(device, [{"phase": 1}], page_size=1)
+
+    with pytest.raises(GridyardError, match="profile-values: unexpected response"):
+        await gridyard_client.profile_values()
+
+
+async def test_profile_values_firmware_too_old(
+    gridyard_client: GridyardClient, device: FakeDevice, device_info: dict[str, Any]
+) -> None:
+    """Test firmware without the capability is not asked, which keeps the session."""
+    versions = load_fixture("proto-ver.local.response")
+    versions["gridyard"]["cap"] = []
+    device.proto_ver = json.dumps(versions).encode()
+    device.missing_endpoints.add("profile-values")
+    await gridyard_client.device_info()
+    session_id = device.session_id
+
+    with pytest.raises(FirmwareTooOld, match="profile-values"):
+        await gridyard_client.profile_values()
+
+    assert (await gridyard_client.device_info()).device_id == device_info["device_id"]
+    assert device.session_id == session_id
+
+
+@pytest.mark.usefixtures("device_info")
+async def test_profile_values_after_firmware_update(
+    gridyard_client: GridyardClient, device: FakeDevice
+) -> None:
+    """Test the capabilities follow a firmware update: a new session reads them."""
+    proto_ver = device.proto_ver
+    device.proto_ver = proto_ver.replace(b'"profile-values",', b"")
+    device.endpoints["profile-values"] = answer(load_fixture("profile-values.response"))
+    with pytest.raises(FirmwareTooOld):
+        await gridyard_client.profile_values()
+
+    device.proto_ver = proto_ver
+    device.restart_pending = True
+    await gridyard_client.device_info()
+    await gridyard_client.device_info()
+
+    assert len((await gridyard_client.profile_values()).values) == 4
+
+
+# What a profile reads as (quantity, phase): does it give a total power, and does it
+# read any power? Some cases do not occur in the profile catalog (import-export-phases,
+# export-only, two-phases, mixed-phases); custom profiles can have them.
+LINES = (1, 2, 3)
+READS = {
+    "power": ([("power", 0)], True, True),
+    "power-and-phases": ([("power", p) for p in (0, *LINES)], True, True),
+    "phases": ([("power", p) for p in LINES], True, True),
+    "import-export": ([("power_import", 0), ("power_export", 0)], True, True),
+    "import-export-phases": (
+        [(q, p) for q in ("power_import", "power_export") for p in LINES],
+        True,
+        True,
+    ),
+    "import-only": ([("power_import", 0)], False, True),
+    "import-phases-only": ([("power_import", p) for p in LINES], False, True),
+    "export-only": ([("power_export", 0)], False, True),
+    "one-phase": ([("power", 1)], False, True),
+    "two-phases": ([("power", 1), ("power", 2)], False, True),
+    "mixed-phases": (
+        [("power", 1), ("power", 2), ("power_import", 3)],
+        False,
+        True,
+    ),
+    "meter-readings": ([("energy_import", 0), ("voltage", 1)], False, False),
+    "nothing": ([], False, False),
+}
+
+
+@pytest.mark.parametrize("case", READS.values(), ids=READS.keys())
+def test_profile_power(case: tuple[list[tuple[str, int]], bool, bool]) -> None:
+    """Test total_power agrees with Record.power, and reads_power with sends_power."""
+    reads, total_power, reads_power = case
+    values = ProfileValues(
+        "synthetic",
+        tuple(ProfileValue(q, tariff=0, phase=p, required=False) for q, p in reads),
+    )
+
+    assert values.total_power is total_power
+    assert values.reads_power is reads_power
+    sent_record = record(*((q, p, "1") for q, p in reads))
+    assert (sent_record.power is not None) is total_power
+    assert sent_record.sends_power is reads_power
+
+
+def test_profile_power_tariff() -> None:
+    """Test power of a tariff is power, but not the total."""
+    values = ProfileValues(
+        "synthetic", (ProfileValue("power", tariff=1, phase=0, required=False),)
+    )
+
+    assert not values.total_power
+    assert values.reads_power
+
+
+@pytest.mark.parametrize(
+    ("values", "sends_power"),
+    [
+        ([("power", 0, "0")], True),
+        ([("power", 1, "160")], True),
+        ([("power_import", 0, "300")], True),
+        ([("power_export", 0, "300")], True),
+        ([("energy_import", 0, "1000"), ("reactive_power", 0, "5")], False),
+        ([], False),
+    ],
+    ids=["zero", "one-phase", "import-only", "export-only", "other", "empty"],
+)
+def test_sends_power(values: list[tuple[str, int, str]], *, sends_power: bool) -> None:
+    """Test any active power counts, also where it gives no total."""
+    assert record(*values).sends_power is sends_power
+
+
 NEW_BOOT_ID = "fedcba9876543210"
 
 
@@ -546,6 +790,29 @@ async def test_set_profile_lost_response(
 
     await gridyard_client.set_profile("iec-apator-12ec3")
 
+    assert sent(device, "profile") == 1
+
+
+@pytest.mark.usefixtures("fast_restart")
+async def test_set_profile_login_interrupted(
+    gridyard_client: GridyardClient,
+    device: FakeDevice,
+    device_info: dict[str, Any],
+    device_state: dict[str, Any],
+) -> None:
+    """Test logins that another client interrupts do not end the wait."""
+
+    def profile(data: bytes) -> bytes:
+        device_info["profile"] = data.decode()
+        device.interrupted_logins = 2
+        restart(device, device_state)
+        return b"OK"
+
+    device.endpoints["profile"] = profile
+
+    await gridyard_client.set_profile("iec-apator-12ec3")
+
+    assert device.interrupted_logins == 0
     assert sent(device, "profile") == 1
 
 
@@ -732,6 +999,28 @@ async def test_update(
     assert progress[-1] == (len(IMAGE), len(IMAGE))
     assert [sent for sent, _ in progress] == sorted(sent for sent, _ in progress)
     assert trial_polls >= 2
+
+
+@pytest.mark.usefixtures("fast_restart")
+async def test_update_login_interrupted(
+    gridyard_client: GridyardClient,
+    update_device: FakeDevice,
+    device_state: dict[str, Any],
+) -> None:
+    """Test logins that another client interrupts do not fail the update."""
+
+    def installed(version: str) -> None:
+        restart(update_device, device_state)
+        update_device.lost_responses = 1  # the session is gone
+        update_device.interrupted_logins = 2
+        device_state["state"]["firmware"] = version
+        set_update_axis(device_state, "idle", None)
+
+    update_device.on_update = installed
+
+    await gridyard_client.update(NEW_FIRMWARE, IMAGE)
+
+    assert update_device.interrupted_logins == 0
 
 
 @pytest.mark.usefixtures("fast_restart")
@@ -1208,6 +1497,26 @@ async def test_wait_for_detect_found_waits_for_restart(
     assert status.result is DetectResult.FOUND
     assert status.profile_id == "iec-apator-12ec3"
     assert device_state["state"]["boot_id"] == NEW_BOOT_ID
+
+
+@pytest.mark.usefixtures("fast_detect")
+async def test_wait_for_detect_login_interrupted(
+    gridyard_client: GridyardClient,
+    device: FakeDevice,
+    device_state: dict[str, Any],
+) -> None:
+    """Test logins that another client interrupts do not end the detection."""
+    done = detect_json(phase="done", result="same")
+    serve_detect_steps(device, device_state, [None, RUNNING, "offline", done])
+
+    def interrupt(status: DetectStatus | None) -> None:
+        if status is not None and status.result is None:
+            device.interrupted_logins = 2
+
+    status = await gridyard_client.wait_for_detect(interrupt)
+
+    assert status.result is DetectResult.SAME
+    assert device.interrupted_logins == 0
 
 
 @pytest.mark.usefixtures("fast_detect")

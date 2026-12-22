@@ -28,9 +28,9 @@ from gridyard import srp6a
 from gridyard.proto import constants_pb2, sec2_pb2, session_pb2
 
 USERNAME = "wifiprov"
-PROTO_VER = (
-    Path(__file__).parent / "fixtures" / "proto-ver.local.response.json"
-).read_bytes()
+FIXTURES = Path(__file__).parent / "fixtures"
+PROTO_VER = (FIXTURES / "proto-ver.local.response.json").read_bytes()
+PROTO_VER_LOCAL = (FIXTURES / "proto-ver.local-password.response.json").read_bytes()
 N, G = srp6a.get_ng(srp6a.NG_3072)
 N_LEN = len(srp6a.long_to_bytes(N))
 HASH = hashlib.sha512
@@ -45,11 +45,9 @@ class FakeDevice:
 
     def __init__(self, setup_code: str) -> None:
         """Compute salt and verifier for the setup code, as the device does at start."""
-        # Not from srp6a: it has to agree with the device, not with itself.
-        self.salt = b"\x01" + os.urandom(15)
-        inner = HASH(f"{USERNAME}:{setup_code}".encode()).digest()
-        x = int.from_bytes(HASH(self.salt + inner).digest(), "big")
-        self.verifier = pow(G, x, N)
+        self.proto_ver = PROTO_VER
+        self.logins = 0
+        self._set_password(setup_code)
         self.endpoints: dict[str, Callable[[bytes], bytes]] = {
             "echo": lambda data: data
         }
@@ -60,7 +58,11 @@ class FakeDevice:
         self.lost_responses = 0
         self.slow_responses = 0
         self.slow_response_s = 0.0
-        self.proto_ver = PROTO_VER
+        # In the pause after a failed login the device refuses the first step.
+        self.login_paused = False
+        # Logins that another client interrupts between the two steps.
+        self.interrupted_logins = 0
+        self.slow_proof_s = 0.0
         self.restart_pending = False
         # Update: offer from update-begin, single-use token, what POST /update got.
         self.update_offer: dict | None = None
@@ -72,6 +74,19 @@ class FakeDevice:
         self._handshake: tuple[int, int, bytes] | None = None
         self._cipher: AESGCM | None = None
         self._iv = bytearray()
+
+    def set_local_password(self, password: str) -> None:
+        """Take this password instead of the setup code and say so in proto-ver."""
+        self._set_password(password)
+        self.proto_ver = PROTO_VER_LOCAL
+        self._open_session()
+
+    def _set_password(self, password: str) -> None:
+        # Not from srp6a: it has to agree with the device, not with itself.
+        self.salt = b"\x01" + os.urandom(15)
+        inner = HASH(f"{USERNAME}:{password}".encode()).digest()
+        x = int.from_bytes(HASH(self.salt + inner).digest(), "big")
+        self.verifier = pow(G, x, N)
 
     def app(self) -> web.Application:
         """Return the HTTP server of the device."""
@@ -92,6 +107,8 @@ class FakeDevice:
             response_body = self._dispatch(endpoint, body)
         except DeviceFailureError:
             return _close_without_response(request)
+        if endpoint == "prov-session" and self._cipher is not None:
+            await asyncio.sleep(self.slow_proof_s)
         if endpoint in self.endpoints and self.lost_responses:
             self.lost_responses -= 1
             return _close_without_response(request)
@@ -155,11 +172,18 @@ class FakeDevice:
         request = session_pb2.SessionData()
         request.ParseFromString(body)
         if request.sec2.msg == sec2_pb2.S2Session_Command0:
+            self.logins += 1
+            if self.login_paused:
+                raise DeviceFailureError
             return self._command0(request.sec2.sc0)
         if (
             request.sec2.msg == sec2_pb2.S2Session_Command1
             and self._handshake is not None
         ):
+            if self.interrupted_logins:
+                self.interrupted_logins -= 1
+                self._handshake = None
+                raise DeviceFailureError
             return self._command1(request.sec2.sc1)
         raise DeviceFailureError
 

@@ -32,11 +32,18 @@ asyncio.run(main(input("Setup code: ")))
 
 | Method | Endpoint | Result |
 | --- | --- | --- |
-| `connect()` | `proto-ver`, `prov-session` | checks reachability, setup code and API version |
+| `connect()` | `proto-ver`, `prov-session` | checks reachability, password and API version |
+| `uses_local_password()` | `proto-ver` | whether the device takes a local password instead of the setup code; needs no login |
 | `device_info()` | `device-info` | `DeviceInfo` |
 | `state()` | `state` | `State` with the latest `Record`; values are `Decimal`, never `float` |
 | `profiles()` | `profiles` | `Catalog`, read page by page |
+| `profile_values()` | `profile-values` | `ProfileValues`: which values the active profile reads, before the meter sends them |
 | `set_profile(id)` | `profile` | returns once the device restarted with the profile |
+| `telegram()` | `codes` | `Telegram`: all codes the meter sends, with unit and value; `None` before the first telegram |
+| `custom_profile()` | `custom-profile` | `CustomProfile` (`id`, `model`) stored on the device, or `None` |
+| `set_custom_profile(definition, replaces=…)` | `custom-profile` | stores and selects a custom profile; returns it once the device reads with it. With `replaces`, the ID of the edited profile, `CustomProfileChanged` if the device stores another one |
+| `profile_definition(id)` | `profile-values` | `ProfileDefinition`: all that a profile reads and how, to edit the custom one |
+| `delete_custom_profile(id)` | `custom-profile` | returns once the device runs without it; `CustomProfileChanged` if it stores another one |
 | `remove_profile()` | `profile` with `-` | returns once the device runs without profile |
 | `set_meter_key(key)` | `meter-key` | returns once the device restarted |
 | `detect()` | `detect` | starts a meter detection on the device, at most 3 min |
@@ -51,6 +58,23 @@ after a failed one. It sends the session cookie itself, so the `ClientSession` m
 predates, and `DeviceError` with one subclass per error code of the device, such as
 `ApiUnsupported` or `ConfigConflict`.
 
+The login has two steps, and each fails for its own reason:
+
+- `LoginPaused` (a `CannotConnect`): the device refused the first step. After a failed login, also of another client,
+  it takes none for 1 to 300 s, not even with the right code. Try again later.
+- `InvalidAuth`: the device refused the second step. The code is wrong, or another client started a login at the same
+  moment. With a code the user just typed, report it at once. With one that worked before, try again a few times with
+  growing waits; each failure doubles the pause of the device.
+
+Newer firmware can have a local password, which then replaces the setup code. `GridyardClient(websession, host,
+setup_code, local_password=…)` takes both, either can be `None`, and the client sends the one the device asks for. If
+that one is missing, it raises `LocalPasswordRequired` or `SetupCodeRequired` (both `InvalidAuth`) without a login, so
+ask the user at once. What the device says about this is not authenticated: use it only to choose the question.
+`local_password_valid()` checks a typed password; send it unchanged.
+
+A local password is not unique like a setup code. If the address of a device can change, compare `device_id` with the
+expected one after the login: another device can have the same password.
+
 `Record.power` is the total power in W, positive for import, as a `Value` of `power` without tariff and phase. For a
 meter that sends no `power` it is derived, in this order:
 
@@ -60,6 +84,68 @@ meter that sends no `power` it is derived, in this order:
 
 A sum needs all its values in one unit; a missing value or phase gives `None`. `power_import` alone gives `None`: it
 stays 0 W while the household feeds in.
+
+`profile_values()` tells which sensors to expect: `ProfileValues` lists `quantity`, `tariff`, `phase` and `required`
+of each value the active profile reads, and `profile_id`, `None` without a profile. A meter may send fewer values.
+Many send no power until they are unlocked with their PIN; then `ProfileValues.reads_power` is true and
+`Record.sends_power` false:
+
+| Property | True if |
+| --- | --- |
+| `ProfileValues.reads_power` | the profile reads any `power`, `power_import` or `power_export`, also of one phase or tariff |
+| `ProfileValues.total_power` | `Record.power` has a value once the meter sends all values; `power_import` alone is not enough |
+| `Record.sends_power` | the record has any `power`, `power_import` or `power_export`, also of one phase or tariff |
+
+Firmware that predates the list raises `FirmwareTooOld` without a request to the endpoint: the client reads the
+capabilities of the firmware (`gridyard.cap` in `proto-ver`) with every new session.
+`DeviceSession.supports(capability)` returns if the firmware has one.
+
+### Custom profiles
+
+For a meter without a profile in the catalog. The device keeps one custom profile; it stays stored while another
+profile is active, and `set_profile()` with its ID selects it again.
+
+```python
+if await client.supports_custom_profiles():
+    # From the active profile or the latest detection.
+    telegram = await client.telegram()
+    if telegram is not None and not telegram.locked:
+        values = [value for value, code in telegram.suggestions]
+        await client.set_custom_profile(
+            telegram.definition("Meter in the cellar", values)
+        )
+```
+
+- `Telegram.suggestions` holds the codes whose meaning is clear from the OBIS standard, each as a `ProfileValue` with
+  its `TelegramCode`. Codes of the manufacturer, past billing periods and codes with an unexpected unit are only in
+  `Telegram.codes`. To read them, make a `ProfileValue` yourself.
+- `Telegram.definition(model, values)` takes at most 16 values (`PROFILE_VALUES_MAX`). Meter readings become required
+  values, so a record without them is `PARTIAL`; power does not, since many meters hide it until the PIN is entered.
+- **Before you create a profile:** `telegram.sends_power` is false for a meter locked by its PIN. The profile would
+  never read power, not even after the PIN. `telegram.age_ms` tells how old the telegram is; `detect()` gets a new one.
+  Some meters send power without a sign and the direction only as a bit; the library does not suggest that bit yet.
+- `telegram.locked`: the telegram is encrypted and the meter key is missing or wrong; set it with `set_meter_key()`.
+- The device checks the definition. A rejected one raises `ConfigInvalid` with `field`, such as `model` or
+  `values.3.obis`. `custom_model_valid()` checks a name before.
+
+To change the stored profile, start from its definition, not from a telegram, which has only what the meter sends right
+now. `ProfileDefinition.edit()` keeps everything else: interval, direction bit, own mappings and required values.
+
+```python
+stored = await client.custom_profile()
+if stored is not None:
+    definition = await client.profile_definition(stored.id)
+    values = [value for value in definition.values if value.quantity != "voltage"]
+    await client.set_custom_profile(
+        definition.edit(stored.model, values), replaces=stored.id
+    )
+```
+
+With `replaces` a profile that someone else stored in the meantime stays: `CustomProfileChanged` says so, and nothing is
+sent. If `ProfileDefinition.reads_direction` is true, the meter sends its power without a sign and the direction as a
+bit; an edit without the total power drops that bit.
+
+`Telegram.find(value)` returns the code a value of a profile reads, `None` if the meter does not send it.
 
 `DeviceInfo.wifi_ssid` is the name of the Wi-Fi stored on the device, `None` without one and from firmware that
 predates it. Bytes that are not valid UTF-8 and control characters arrive as U+FFFD. The library does not log it.
@@ -85,7 +171,7 @@ variant raises `CannotConnect` (404). `fetch_image()` downloads the image and ch
 to a device. A release fits a device only if its `variant` equals the one the device reports in `DeviceInfo` and
 `State`; a device that reports no variant gets no release, so do not call `fetch_release()` for it.
 
-To check a device from the command line, put the setup code in a file and run:
+To check a device from the command line, put the setup code, or the local password if it has one, in a file and run:
 
 ```sh
 gridyard-check --host 192.0.2.10 --code-file setup-code.txt

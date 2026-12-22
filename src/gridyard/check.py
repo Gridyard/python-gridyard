@@ -1,6 +1,7 @@
 """gridyard-check: open a session with a device and print the responses of endpoints.
 
-The setup code is read from a file so that it does not end up in the shell history.
+The setup code or local password is read from a file so that it does not end up in the
+shell history.
 """
 
 import argparse
@@ -17,10 +18,13 @@ DEFAULT_ENDPOINTS = ["device-info", "state"]
 REQUEST = b'{"api":1}'
 
 
-async def check(host: str, port: int, setup_code: str, endpoints: list[str]) -> None:
+async def check(host: str, port: int, password: str, endpoints: list[str]) -> None:
     """Set up a session, then read and print each endpoint."""
     async with aiohttp.ClientSession(cookie_jar=aiohttp.DummyCookieJar()) as websession:
-        session = DeviceSession(websession, host, setup_code, port=port)
+        # The user passes the one the device takes; a setup code is no local password.
+        session = DeviceSession(
+            websession, host, password, local_password=password, port=port
+        )
         started = time.monotonic()
         await session.connect()
         print(f"session: {time.monotonic() - started:.2f} s")  # noqa: T201
@@ -44,7 +48,8 @@ def main() -> None:
         "--code-file",
         required=True,
         type=Path,
-        help="file with the 12-character setup code",
+        help="file with the 12-character setup code, or with the local password of "
+        "a device that has one",
     )
     parser.add_argument(
         "--endpoint",
@@ -54,6 +59,6 @@ def main() -> None:
         "the setup window has no state)",
     )
     args = parser.parse_args()
-    setup_code = args.code_file.read_text(encoding="utf-8").strip()
+    password = args.code_file.read_text(encoding="utf-8").strip()
     endpoints = args.endpoints or DEFAULT_ENDPOINTS
-    asyncio.run(check(args.host, args.port, setup_code, endpoints))
+    asyncio.run(check(args.host, args.port, password, endpoints))
