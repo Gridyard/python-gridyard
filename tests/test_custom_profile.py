@@ -2,6 +2,7 @@
 
 import json
 from collections.abc import Callable
+from dataclasses import replace
 from decimal import Decimal
 from typing import Any
 
@@ -920,14 +921,15 @@ def test_proposal_name(name: str, *, valid: bool) -> None:
     assert proposal_name_valid(name) is valid
 
 
-def test_angle_not_in_iec() -> None:
-    """Test an angle is only offered where the device can read its unit."""
-    angle = (TelegramCode("1-0:81.7.4", None, "°", Decimal(12)),)
+@pytest.mark.parametrize("family", ["sml", "iec62056-21"])
+def test_angle_needs_its_unit(family: str) -> None:
+    """Test an angle is offered in degrees, not in a unit the device does not know."""
+    angle = TelegramCode("1-0:81.7.4", None, "°", Decimal(12))
 
-    assert [value.quantity for value in suggested(telegram(codes=angle))] == [
-        "phase_angle"
-    ]
-    assert suggested(telegram(codes=angle, family="iec62056-21")) == []
+    source = telegram(codes=(angle,), family=family)
+    assert [value.quantity for value in suggested(source)] == ["phase_angle"]
+    source = telegram(codes=(replace(angle, unit="deg"),), family=family)
+    assert suggested(source) == []
 
 
 # Value a profile reads, family, code of the meter, and whether the device takes it.

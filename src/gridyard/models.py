@@ -495,8 +495,6 @@ _OBIS = re.compile(r"(?:1-\d+:)?(\d+)\.(\d+)\.(\d+)(?:\*0)?", re.ASCII)
 _OBIS_NONE = 255
 # A profile does not read a value with a larger exponent; codes can have one.
 _EXPONENT_MAX = 9
-# Units the device does not know from a meter with IEC 62056-21.
-_NOT_IN_IEC = frozenset({"°", "°C"})
 _OBIS_PHASE_STEP = 20
 _LINES_MAX = 3
 _TARIFF_MAX = 9
@@ -769,8 +767,6 @@ class Telegram:
 
     def _readable(self, value: ProfileValue, code: TelegramCode) -> bool:
         if abs(code.value.as_tuple().exponent) > _EXPONENT_MAX:
-            return False
-        if self.family == "iec62056-21" and UNITS.get(value.quantity) in _NOT_IN_IEC:
             return False
         if value.quantity not in UNITS or (self.family == "dlms" and code.unit is None):
             return True
