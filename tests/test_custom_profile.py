@@ -14,14 +14,17 @@ from gridyard import (
     ConfigInvalid,
     CustomProfile,
     CustomProfileChanged,
+    Direction,
     GridyardClient,
     GridyardError,
+    PowerSign,
     ProfileDefinition,
     ProfileUnknown,
     ProfileValue,
     Telegram,
     TelegramCode,
     client,
+    compare_power_sign,
     custom_model_valid,
 )
 
@@ -122,8 +125,10 @@ async def test_telegram(gridyard_client: GridyardClient, device: FakeDevice) -> 
     assert telegram.sends_power
     assert len(telegram.codes) == 5
     assert telegram.codes[0] == TelegramCode(
-        "1-0:1.8.0", None, "Wh", Decimal("12345678.9")
+        "1-0:1.8.0", None, "Wh", Decimal("12345678.9"), status=0x1C0904
     )
+    assert telegram.codes[1].status is None
+    assert telegram.from_detection
     assert [value.quantity for value, _ in telegram.suggestions] == [
         "energy_import",
         "energy_export",
@@ -683,6 +688,133 @@ def test_reads_direction(quirks: dict[str, Any] | None, *, expected: bool) -> No
     reading = {"family": "sml"} if quirks is None else {**READING, "quirks": quirks}
 
     assert stored_profile(reading).reads_direction is expected
+
+
+POWER = ProfileValue("power", 0, 0, required=False, obis="1-0:16.7.0")
+BIT_11 = Direction("1-0:1.8.0", 11)
+
+
+def test_edit_new_direction() -> None:
+    """Test a new bit replaces the stored one and keeps other quirks."""
+    new = Direction("1-0:2.8.0", 5)
+    reading = {**READING, "quirks": {**READING["quirks"], "other": 1}}
+    profile = stored_profile(reading, POWER)
+
+    assert profile.total_power is POWER
+    assert profile.edit("Neu", profile.values, direction=new)["quirks"] == {
+        "direction": {"status": "1-0:2.8.0", "bit": 5},
+        "other": 1,
+    }
+    plain = stored_profile({"family": "sml"}, POWER)
+    assert plain.edit("Neu", plain.values, direction=new)["quirks"] == {
+        "direction": {"status": "1-0:2.8.0", "bit": 5}
+    }
+    assert stored_profile(READING).total_power is None
+    assert "quirks" not in stored_profile(READING).edit("Neu", [], direction=new)
+
+
+def sample(status: int | None, power: str = "1234") -> Telegram:
+    """Return a telegram as SML_DIRECTION_* in the firmware: status word at 1.8.0."""
+    return telegram(
+        codes=(
+            TelegramCode("1-0:1.8.0", None, "Wh", Decimal(1000), status),
+            TelegramCode("1-0:2.8.0", None, "Wh", Decimal(2000)),
+            TelegramCode("1-0:16.7.0", None, "W", Decimal(power)),
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    ("importing", "exporting", "bit"),
+    [
+        (0x10104, 0x10904, 11),
+        (0x8000000000000000, 0x8000000000000800, 11),
+        (0, 0x8000000000000000, 63),
+        (0x1C0104, 0x1C7904, 11),
+        (0x4, 0x904, 11),
+        (0x1C0104, 0x1C1104, None),
+        (0x1, 0x61, None),
+        (0x80, 0x20, 5),
+        (0x10104, 0x10104, None),
+        (0x10904, 0x10104, None),
+        (None, None, None),
+        (None, 0x10904, None),
+        (0x10104, None, None),
+    ],
+    ids=[
+        "holley",
+        "64-bit",
+        "highest-bit",
+        "fnn-all-lines",
+        "fnn-from-standstill",
+        "fnn-one-line",
+        "two-bits",
+        "one-on-one-off",
+        "same",
+        "mixed-up",
+        "no-status",
+        "status-only-exporting",
+        "status-only-importing",
+    ],
+)
+def test_compare_power_sign(
+    importing: int | None, exporting: int | None, bit: int | None
+) -> None:
+    """Test only a clear bit is suggested; the cases are those of the gridyard app."""
+    direction = None if bit is None else Direction("1-0:1.8.0", bit)
+
+    sign = compare_power_sign(POWER, sample(importing), sample(exporting))
+
+    assert sign == PowerSign(direction=direction)
+
+
+def test_compare_power_sign_signed() -> None:
+    """Test a meter that sends the minus itself, also with samples mixed up."""
+    signed = PowerSign(signed=True)
+
+    assert compare_power_sign(POWER, sample(0x104), sample(0x904, "-5")) == signed
+    assert compare_power_sign(POWER, sample(0x104, "-5"), sample(0x904)) == signed
+
+
+def test_compare_power_sign_without_power() -> None:
+    """Test 0 W or no power while feeding in says nothing about a bit."""
+    locked = telegram(codes=(TelegramCode("1-0:1.8.0", None, "Wh", Decimal(1), 0x904),))
+
+    assert compare_power_sign(POWER, sample(0x104), sample(0x904, "0.0")) == PowerSign()
+    assert compare_power_sign(POWER, sample(0x104), locked) == PowerSign()
+    assert compare_power_sign(POWER, locked, sample(0x904)) == PowerSign()
+
+
+def test_compare_power_sign_several_codes() -> None:
+    """Test the same status word at two codes is one bit, different ones are none."""
+
+    def both(first: int, second: int) -> Telegram:
+        return telegram(
+            codes=(
+                TelegramCode("1-0:2.8.0", None, "Wh", Decimal(1), first),
+                TelegramCode("1-0:1.8.0", None, "Wh", Decimal(1), second),
+                TelegramCode("1-0:16.7.0", None, "W", Decimal(1)),
+            )
+        )
+
+    same = compare_power_sign(POWER, both(0x104, 0x104), both(0x904, 0x904))
+    assert same.direction == Direction("1-0:2.8.0", 11)
+    other = compare_power_sign(POWER, both(0x0, 0x0), both(0x1, 0x2))
+    assert other == PowerSign()
+
+
+def test_power_with_direction() -> None:
+    """Test the power gets its sign as on the device."""
+    assert sample(0x904).power(POWER, BIT_11) == Decimal(-1234)
+    assert sample(0x104).power(POWER, BIT_11) == Decimal(1234)
+    assert sample(0x904).power(POWER, None) == Decimal(1234)
+    assert sample(None).power(POWER, BIT_11) == Decimal(1234)
+    assert sample(0x904, "-5").power(POWER, BIT_11) == Decimal(-5)
+    assert str(sample(0x904, "0").power(POWER, BIT_11)) == "0"
+    assert telegram().power(POWER, BIT_11) is None
+    # The first code with a status word counts, also behind one without.
+    assert sample(0x904).status("1.8.0") == 0x904
+    assert sample(0x904).status("1-0:2.8.0") is None
 
 
 # Value a profile reads, family, code of the meter, and whether the device takes it.

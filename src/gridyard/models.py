@@ -560,13 +560,14 @@ class TelegramCode:
 
     unit is that of the contract, the text of the meter for one unknown to the
     device, and None without one. position stands for a meter that sends no codes;
-    then obis and unit are None.
+    then obis and unit are None. status is the status word of an SML meter.
     """
 
     obis: str | None
     position: int | None
     unit: str | None
     value: Decimal
+    status: int | None = None
 
     @classmethod
     def from_json(cls, data: dict[str, Any]) -> TelegramCode:
@@ -576,6 +577,7 @@ class TelegramCode:
             position=data.get("position"),
             unit=data.get("unit"),
             value=Decimal(data["m"]).scaleb(data["e"]),
+            status=int(data["status"], 16) if "status" in data else None,
         )
 
     @property
@@ -602,6 +604,22 @@ class TelegramCode:
         return ProfileValue(quantity, tariff, phase, required=False, obis=self.obis)
 
 
+@dataclass(frozen=True, slots=True)
+class Direction:
+    """Bit of a status word that says in which direction the power flows.
+
+    Some SML meters send their power without a sign. The device makes the total power
+    negative while the bit is set in the status word of the code status.
+    """
+
+    status: str
+    bit: int
+
+    def to_json(self) -> dict[str, Any]:
+        """Return the bit for the definition of a custom profile."""
+        return {"status": self.status, "bit": self.bit}
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Telegram:
     """Latest telegram of the meter with all its codes, the base of a custom profile.
@@ -609,7 +627,7 @@ class Telegram:
     serial and request say how the telegram arrived, as in a definition. locked: the
     telegram is encrypted and the meter key is missing or wrong, so there are no
     codes. truncated: the meter may send more codes than the device reads. age_ms: how
-    long ago it arrived; one of a detection stays until the next.
+    long ago it arrived; one of a detection (from_detection) stays until the next.
     """
 
     age_ms: int
@@ -619,6 +637,7 @@ class Telegram:
     encrypted: bool
     truncated: bool
     codes: tuple[TelegramCode, ...]
+    from_detection: bool = False
 
     @classmethod
     def from_json(
@@ -633,6 +652,7 @@ class Telegram:
             encrypted=data.get("encrypted", False),
             truncated=data.get("truncated", False),
             codes=codes,
+            from_detection=data["source"] == "detect",
         )
 
     @property
@@ -683,6 +703,30 @@ class Telegram:
                 return code if self._readable(value, code) else None
         return None
 
+    def status(self, obis: str) -> int | None:
+        """Return the status word the device reads for obis: the first that fits."""
+        for code in self.codes:
+            if (
+                code.status is not None
+                and code.obis is not None
+                and self._same_code(obis, code.obis)
+            ):
+                return code.status
+        return None
+
+    def power(self, value: ProfileValue, direction: Direction | None) -> Decimal | None:
+        """Return the total power as a profile with this direction bit reads it.
+
+        value is that of the total power in the profile. None if the telegram lacks it.
+        """
+        code = self.find(value)
+        if code is None:
+            return None
+        status = None if direction is None else self.status(direction.status)
+        if status is not None and status >> direction.bit & 1:
+            return -abs(code.value)
+        return code.value
+
     def _readable(self, value: ProfileValue, code: TelegramCode) -> bool:
         if abs(code.value.as_tuple().exponent) > _EXPONENT_MAX:
             return False
@@ -716,6 +760,62 @@ class Telegram:
         if self.encrypted:
             definition["encrypted"] = True
         return definition
+
+
+# Meters by the FNN specification for basic meters (chapter 5.1.6) have 04 in the lowest
+# byte of the status word. Bit 11 is the direction of the total there and 12 to 14 are
+# those of L1 to L3: feeding in often changes several bits, or only one of a line.
+_FNN_MARK = 0x04
+_FNN_TOTAL = 1 << 11
+
+
+@dataclass(frozen=True, slots=True)
+class PowerSign:
+    """What two telegrams tell about the sign of the total power.
+
+    signed: the meter sends the minus itself, there is nothing to set. direction: the
+    bit for ProfileDefinition.edit(), None without a clear one.
+    """
+
+    signed: bool = False
+    direction: Direction | None = None
+
+
+def _turned_on(before: int | None, after: int | None) -> list[int]:
+    """Return the bits that are set only in after, for an FNN meter only the total."""
+    if before is None or after is None:
+        return []
+    bits = after & ~before
+    if before & 0xFF == after & 0xFF == _FNN_MARK:
+        bits &= _FNN_TOTAL
+    return [bit for bit in range(bits.bit_length()) if bits >> bit & 1]
+
+
+def compare_power_sign(
+    value: ProfileValue, importing: Telegram, exporting: Telegram
+) -> PowerSign:
+    """Compare a telegram from while the household draws power with one from feeding in.
+
+    value is that of the total power in the profile. A bit counts only if it is the only
+    one that is set while feeding in and not while drawing; a wrong one would turn the
+    sign at the wrong time. At 0 W while feeding in there is none.
+    """
+    bought, fed = importing.find(value), exporting.find(value)
+    if bought is None or fed is None:
+        return PowerSign()
+    if bought.value < 0 or fed.value < 0:
+        return PowerSign(signed=True)
+    if not fed.value:
+        return PowerSign()
+    # The same status word is often at several codes; the first one counts.
+    found = [
+        Direction(code.obis, bit)
+        for code in exporting.codes
+        if code.obis is not None
+        for bit in _turned_on(importing.status(code.obis), exporting.status(code.obis))
+    ]
+    clear = len({direction.bit for direction in found}) == 1
+    return PowerSign(direction=found[0] if clear else None)
 
 
 # Fields of a profile-values page that do not belong to the definition.
@@ -763,21 +863,37 @@ class ProfileDefinition:
         """
         return "direction" in self.reading.get("quirks", {})
 
-    def edit(self, model: str, values: Sequence[ProfileValue]) -> dict[str, Any]:
+    @property
+    def total_power(self) -> ProfileValue | None:
+        """Return the value of the total power, the only one with a direction bit."""
+        for value in self.values:
+            if (value.quantity, value.tariff, value.phase) == _DIRECTED:
+                return value
+        return None
+
+    def edit(
+        self,
+        model: str,
+        values: Sequence[ProfileValue],
+        *,
+        direction: Direction | None = None,
+    ) -> dict[str, Any]:
         """Return the definition with this name and these values.
 
         Everything else stays, also which values are required. Values can come from
-        this profile and from Telegram.suggestions. The direction bit goes with the
-        total power, since the device takes it only for that.
+        this profile and from Telegram.suggestions. direction replaces the direction
+        bit, None keeps it. It goes with the total power, since the device takes it
+        only for that.
         """
         reading = dict(self.reading)
         keys = {(value.quantity, value.tariff, value.phase) for value in values}
-        if "quirks" in reading and _DIRECTED not in keys:
-            quirks = {
-                k: v for k, v in reading.pop("quirks").items() if k != "direction"
-            }
-            if quirks:
-                reading["quirks"] = quirks
+        quirks = dict(reading.pop("quirks", {}))
+        if _DIRECTED not in keys:
+            quirks.pop("direction", None)
+        elif direction is not None:
+            quirks["direction"] = direction.to_json()
+        if quirks:
+            reading["quirks"] = quirks
         return {**reading, "model": model, "values": _values_json(values, self.values)}
 
 

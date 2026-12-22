@@ -123,7 +123,7 @@ if await client.supports_custom_profiles():
   values, so a record without them is `PARTIAL`; power does not, since many meters hide it until the PIN is entered.
 - **Before you create a profile:** `telegram.sends_power` is false for a meter locked by its PIN. The profile would
   never read power, not even after the PIN. `telegram.age_ms` tells how old the telegram is; `detect()` gets a new one.
-  Some meters send power without a sign and the direction only as a bit; the library does not suggest that bit yet.
+  Some meters send power without a sign and the direction only as a bit: see [below](#direction-of-the-power).
 - `telegram.locked`: the telegram is encrypted and the meter key is missing or wrong; set it with `set_meter_key()`.
 - The device checks the definition. A rejected one raises `ConfigInvalid` with `field`, such as `model` or
   `values.3.obis`. `custom_model_valid()` checks a name before.
@@ -146,6 +146,31 @@ sent. If `ProfileDefinition.reads_direction` is true, the meter sends its power 
 bit; an edit without the total power drops that bit.
 
 `Telegram.find(value)` returns the code a value of a profile reads, `None` if the meter does not send it.
+
+#### Direction of the power
+
+Some SML meters send their power without a sign, and the direction only as a bit in a status word. To find the bit,
+compare a telegram from while the household draws power with one from while it feeds in:
+
+```python
+definition = await client.profile_definition(stored.id)
+power = definition.total_power
+drawing = await client.telegram()  # then again while feeding in
+sign = compare_power_sign(power, drawing, feeding_in)
+if sign.direction is not None:
+    print(feeding_in.power(power, sign.direction))  # with a minus; ask the user
+    await client.set_custom_profile(
+        definition.edit(stored.model, definition.values, direction=sign.direction),
+        replaces=stored.id,
+    )
+```
+
+- `sign.signed`: the meter sends the minus itself, there is nothing to set.
+- `sign.direction` is `None` without a clear bit. It has to be the only one that is set while feeding in and not while
+  drawing. Meters by the FNN specification for basic meters (lowest byte of the status word `04`) also have bits per
+  phase; there only bit 11 counts, the total.
+- `Telegram.from_detection`: the telegram of a detection stays the same until the next one. Store the profile first,
+  then compare: from then on each telegram is new.
 
 `DeviceInfo.wifi_ssid` is the name of the Wi-Fi stored on the device, `None` without one and from firmware that
 predates it. Bytes that are not valid UTF-8 and control characters arrive as U+FFFD. The library does not log it.
