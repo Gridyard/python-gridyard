@@ -334,14 +334,12 @@ class ProfileValues:
 
     @property
     def reads_power(self) -> bool:
-        """Return if the profile reads what the household draws: total or L1 to L3.
+        """Return if the profile reads any active power, also only for one phase.
 
-        True also for power_import without power_export, unlike total_power.
+        The counterpart of Record.sends_power: if this is true and that is false, the
+        meter is probably locked by its PIN. The device decides the same way (reduced).
         """
-        return any(
-            self._reads((quantity, 0)) or self._reads(*_lines(quantity))
-            for quantity in ("power", "power_import")
-        )
+        return any(value.quantity in _POWER_QUANTITIES for value in self.values)
 
 
 @dataclass(frozen=True, slots=True)

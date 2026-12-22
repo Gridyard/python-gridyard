@@ -81,7 +81,7 @@ Many send no power until they are unlocked with their PIN; then `ProfileValues.r
 
 | Property | True if |
 | --- | --- |
-| `ProfileValues.reads_power` | the profile reads `power` or `power_import`, as a total or on all of L1 to L3 |
+| `ProfileValues.reads_power` | the profile reads any `power`, `power_import` or `power_export`, also of one phase or tariff |
 | `ProfileValues.total_power` | `Record.power` has a value once the meter sends all values; `power_import` alone is not enough |
 | `Record.sends_power` | the record has any `power`, `power_import` or `power_export`, also of one phase or tariff |
 

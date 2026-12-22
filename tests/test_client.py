@@ -602,7 +602,8 @@ async def test_profile_values_after_firmware_update(
 
 
 # What a profile reads as (quantity, phase): does it give a total power, and does it
-# read what the household draws? All cases occur in the profile catalog.
+# read any power? Some cases do not occur in the profile catalog (import-export-phases,
+# export-only, two-phases, mixed-phases); custom profiles can have them.
 LINES = (1, 2, 3)
 READS = {
     "power": ([("power", 0)], True, True),
@@ -616,13 +617,13 @@ READS = {
     ),
     "import-only": ([("power_import", 0)], False, True),
     "import-phases-only": ([("power_import", p) for p in LINES], False, True),
-    "export-only": ([("power_export", 0)], False, False),
-    "one-phase": ([("power", 1)], False, False),
-    "two-phases": ([("power", 1), ("power", 2)], False, False),
+    "export-only": ([("power_export", 0)], False, True),
+    "one-phase": ([("power", 1)], False, True),
+    "two-phases": ([("power", 1), ("power", 2)], False, True),
     "mixed-phases": (
         [("power", 1), ("power", 2), ("power_import", 3)],
         False,
-        False,
+        True,
     ),
     "meter-readings": ([("energy_import", 0), ("voltage", 1)], False, False),
     "nothing": ([], False, False),
@@ -631,7 +632,7 @@ READS = {
 
 @pytest.mark.parametrize("case", READS.values(), ids=READS.keys())
 def test_profile_power(case: tuple[list[tuple[str, int]], bool, bool]) -> None:
-    """Test total_power agrees with Record.power, and reads_power as in the app."""
+    """Test total_power agrees with Record.power, and reads_power with sends_power."""
     reads, total_power, reads_power = case
     values = ProfileValues(
         "synthetic",
@@ -640,17 +641,19 @@ def test_profile_power(case: tuple[list[tuple[str, int]], bool, bool]) -> None:
 
     assert values.total_power is total_power
     assert values.reads_power is reads_power
-    assert (record(*((q, p, "1") for q, p in reads)).power is not None) is total_power
+    sent_record = record(*((q, p, "1") for q, p in reads))
+    assert (sent_record.power is not None) is total_power
+    assert sent_record.sends_power is reads_power
 
 
-def test_profile_power_tariff_ignored() -> None:
-    """Test power of a tariff does not count as the total."""
+def test_profile_power_tariff() -> None:
+    """Test power of a tariff is power, but not the total."""
     values = ProfileValues(
         "synthetic", (ProfileValue("power", tariff=1, phase=0, required=False),)
     )
 
     assert not values.total_power
-    assert not values.reads_power
+    assert values.reads_power
 
 
 @pytest.mark.parametrize(
