@@ -21,12 +21,15 @@ from .exceptions import (
     invalid_response,
 )
 from .models import (
+    UNITS,
     Catalog,
     DetectResult,
     DetectState,
     DetectStatus,
     DeviceInfo,
     Profile,
+    ProfileValue,
+    ProfileValues,
     State,
 )
 from .session import REQUEST_TIMEOUT_S, DeviceSession
@@ -50,8 +53,8 @@ REMOVE_PROFILE = "-"
 # and gives up after 200 s.
 DETECT_POLL_INTERVAL_S = 3.0
 DETECT_TIMEOUT_S = 200.0
-# A catalog that changes while it is read is read again from the start.
-CATALOG_ATTEMPTS = 3
+# A list that changes while it is read page by page is read again from the start.
+PAGED_ATTEMPTS = 3
 
 
 class GridyardClient:
@@ -89,12 +92,28 @@ class GridyardClient:
 
     async def profiles(self) -> Catalog:
         """Read the whole profile catalog page by page."""
-        for _ in range(CATALOG_ATTEMPTS):
-            catalog = await self._read_catalog()
-            if catalog is not None:
-                return catalog
-        msg = f"profiles: catalog changed while reading, {CATALOG_ATTEMPTS} times"
-        raise GridyardError(msg)
+        catalog, profiles = await self._pages(
+            "profiles", "catalog", "profiles", Profile.from_json
+        )
+        return Catalog(catalog=catalog, profiles=profiles)
+
+    async def profile_values(self) -> ProfileValues:
+        """Read which values the active meter profile reads, page by page.
+
+        Values with a quantity this library does not know are left out, as in
+        Record. Firmware that predates the list raises FirmwareTooOld; the values
+        then only show in the records of the meter.
+        """
+        if not await self._session.supports("profile-values"):
+            msg = "profile-values: the firmware of the device lacks this endpoint"
+            raise FirmwareTooOld(msg)
+        profile_id, values = await self._pages(
+            "profile-values", "profile", "values", ProfileValue.from_json
+        )
+        return ProfileValues(
+            profile_id=profile_id or None,
+            values=tuple(value for value in values if value.quantity in UNITS),
+        )
 
     async def set_profile(self, profile_id: str) -> None:
         """Select the meter profile; return once the device restarted with it."""
@@ -262,25 +281,50 @@ class GridyardClient:
         msg = f"{endpoint}: device did not restart within {RESTART_TIMEOUT_S} s"
         raise GridyardError(msg)
 
-    async def _read_catalog(self) -> Catalog | None:
-        """Read all pages; None if the catalog changed in between."""
-        catalog = None
-        profiles: list[Profile] = []
+    async def _pages[T](
+        self,
+        endpoint: str,
+        id_field: str,
+        list_field: str,
+        parse: Callable[[dict[str, Any]], T],
+    ) -> tuple[str, tuple[T, ...]]:
+        """Read a list page by page and return its ID and entries.
+
+        Every page names the ID of the list; if it changes in between, the list is
+        read again from the start.
+        """
+        for _ in range(PAGED_ATTEMPTS):
+            read = await self._read_pages(endpoint, id_field, list_field, parse)
+            if read is not None:
+                return read
+        msg = f"{endpoint}: {id_field} changed while reading, {PAGED_ATTEMPTS} times"
+        raise GridyardError(msg)
+
+    async def _read_pages[T](
+        self,
+        endpoint: str,
+        id_field: str,
+        list_field: str,
+        parse: Callable[[dict[str, Any]], T],
+    ) -> tuple[str, tuple[T, ...]] | None:
+        """Read all pages; None if the ID of the list changed in between."""
+        list_id = None
+        entries: list[T] = []
         while True:
-            page = await self._json("profiles", {"offset": len(profiles)})
-            with invalid_response("profiles"):
-                page_catalog = page["catalog"]
+            page = await self._json(endpoint, {"offset": len(entries)})
+            with invalid_response(endpoint):
+                page_id = page[id_field]
                 total = page["total"]
-                entries = [Profile.from_json(entry) for entry in page["profiles"]]
-            if catalog is None:
-                catalog = page_catalog
-            if page_catalog != catalog:
+                page_entries = [parse(entry) for entry in page[list_field]]
+            if list_id is None:
+                list_id = page_id
+            if page_id != list_id:
                 return None
-            profiles.extend(entries)
-            if len(profiles) >= total:
-                return Catalog(catalog=catalog, profiles=tuple(profiles))
-            if not entries:
-                msg = f"profiles: empty page at offset {len(profiles)} of {total}"
+            entries.extend(page_entries)
+            if len(entries) >= total:
+                return list_id, tuple(entries)
+            if not page_entries:
+                msg = f"{endpoint}: empty page at offset {len(entries)} of {total}"
                 raise GridyardError(msg)
 
     async def _json(

@@ -81,11 +81,24 @@ class DeviceSession:
         self._lock = asyncio.Lock()
         self._cookie: str | None = None
         self._security: Security2 | None = None
+        self._capabilities: frozenset[str] = frozenset()
 
     async def connect(self) -> None:
         """Set up a new session with the device."""
         async with self._lock:
             await self._connect()
+
+    async def supports(self, capability: str) -> bool:
+        """Return if the firmware names the capability in proto-ver (gridyard.cap).
+
+        Ask before a request to an endpoint of newer firmware: the device answers
+        404 without one, which costs the session. Every new session reads the list
+        again, so it also follows a firmware update.
+        """
+        async with self._lock:
+            if self._security is None:
+                await self._connect()
+            return capability in self._capabilities
 
     async def request(
         self, endpoint: str, data: bytes, *, idempotent: bool = True
@@ -146,9 +159,8 @@ class DeviceSession:
             versions = await self._post("proto-ver", b"---")
         except _TransportError as err:
             raise CannotConnect(str(err)) from err
-        security = Security2(
-            _check_versions(versions), USERNAME, self._setup_code, verbose=False
-        )
+        patch_version, self._capabilities = _check_versions(versions)
+        security = Security2(patch_version, USERNAME, self._setup_code, verbose=False)
 
         # SRP6a takes tens of milliseconds on a laptop and longer on small hosts.
         command0 = await asyncio.to_thread(security.security_session, None)
@@ -225,14 +237,17 @@ class DeviceSession:
         return body
 
 
-def _check_versions(response: bytes) -> int:
-    """Check API and security scheme in a proto-ver response; return sec_patch_ver.
+def _check_versions(response: bytes) -> tuple[int, frozenset[str]]:
+    """Check API and security scheme in a proto-ver response.
 
-    Firmware before the local API contract has no gridyard entry and no local API.
+    Return sec_patch_ver and the capabilities. Firmware before the local API
+    contract has no gridyard entry and no local API.
     """
     with invalid_response("proto-ver"):
         versions = json.loads(response)
-        api_version = versions.get("gridyard", {}).get("ver")
+        gridyard = versions.get("gridyard", {})
+        api_version = gridyard.get("ver")
+        capabilities = frozenset(gridyard.get("cap") or ())
         security_scheme = versions["prov"]["sec_ver"]
         patch_version = versions["prov"]["sec_patch_ver"]
     if api_version != API_VERSION:
@@ -243,4 +258,4 @@ def _check_versions(response: bytes) -> int:
             f"device uses security scheme {security_scheme}, expected {SECURITY_SCHEME}"
         )
         raise GridyardError(msg)
-    return patch_version
+    return patch_version, capabilities

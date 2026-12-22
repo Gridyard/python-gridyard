@@ -1,7 +1,9 @@
 """Test the encrypted session against the fake device."""
 
 import hashlib
+import json
 from collections.abc import Awaitable, Callable
+from typing import Any
 
 import aiohttp
 import pytest
@@ -179,3 +181,33 @@ async def test_missing_endpoint(
     assert await session.request("echo", DATA) == DATA
     assert device.session_id != first_session
     assert device.applied == [("echo", DATA)]
+
+
+@pytest.mark.parametrize(
+    ("gridyard", "supported"),
+    [
+        ({"ver": "1", "cap": ["new", "echo"]}, True),
+        ({"ver": "1", "cap": ["new"]}, False),
+        ({"ver": "1", "cap": []}, False),
+        ({"ver": "1", "cap": None}, False),
+        ({"ver": "1"}, False),
+    ],
+    ids=["listed", "others", "empty", "null", "missing"],
+)
+async def test_supports(
+    device: FakeDevice,
+    make_session: Callable[..., DeviceSession],
+    gridyard: dict[str, Any],
+    *,
+    supported: bool,
+) -> None:
+    """Test the capabilities of proto-ver; the first question sets up the session."""
+    versions = {**json.loads(device.proto_ver), "gridyard": gridyard}
+    device.proto_ver = json.dumps(versions).encode()
+    session = make_session()
+
+    assert await session.supports("echo") is supported
+    first_session = device.session_id
+    assert await session.supports("echo") is supported
+    assert await session.request("echo", DATA) == DATA
+    assert device.session_id == first_session

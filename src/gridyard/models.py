@@ -265,6 +265,66 @@ class Catalog:
 
 
 @dataclass(frozen=True, slots=True)
+class ProfileValue:
+    """Value a meter profile reads; tariff and phase as in Value.
+
+    required: part of every complete record; without it the quality is PARTIAL.
+    """
+
+    quantity: str
+    tariff: int
+    phase: int
+    required: bool
+
+    @classmethod
+    def from_json(cls, data: dict[str, Any]) -> ProfileValue:
+        """Parse one entry of a profile-values page."""
+        return cls(
+            quantity=data["quantity"],
+            tariff=data.get("tariff", 0),
+            phase=data.get("phase", 0),
+            required=data.get("required", False),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class ProfileValues:
+    """Values the active meter profile reads, known before the meter sends them.
+
+    profile_id is None on a device without profile, which reads no values. A meter
+    may send fewer values, for example no power until it is unlocked with its PIN.
+    """
+
+    profile_id: str | None
+    values: tuple[ProfileValue, ...]
+
+    def _reads(self, *keys: tuple[str, int]) -> bool:
+        """Return if the profile reads every (quantity, phase) without tariff."""
+        read = {
+            (value.quantity, value.phase) for value in self.values if not value.tariff
+        }
+        return read.issuperset(keys)
+
+    @property
+    def total_power(self) -> bool:
+        """Return if Record.power has a value once the meter sends every value."""
+        return any(
+            self._reads(*added, *subtracted) for added, subtracted in _POWER_SOURCES
+        )
+
+    @property
+    def reads_power(self) -> bool:
+        """Return if the profile reads what the household draws: total or L1 to L3.
+
+        True also for power_import without power_export, unlike total_power.
+        """
+        return any(
+            self._reads((quantity, 0)) or self._reads(*_lines(quantity))
+            for quantity in ("power", "power_import")
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class Value:
     """One measured value.
 
@@ -292,6 +352,26 @@ class Value:
         )
 
 
+# Quantities of active power. A meter locked by its PIN sends none of them.
+_POWER_QUANTITIES = frozenset({"power", "power_import", "power_export"})
+
+
+def _lines(quantity: str) -> tuple[tuple[str, int], ...]:
+    """Return the keys of a quantity on L1 to L3."""
+    return tuple((quantity, phase) for phase in (1, 2, 3))
+
+
+# What the total power is made of, best first: (quantity, phase) to add and to subtract.
+_POWER_SOURCES: tuple[
+    tuple[tuple[tuple[str, int], ...], tuple[tuple[str, int], ...]], ...
+] = (
+    ((("power", 0),), ()),
+    ((("power_import", 0),), (("power_export", 0),)),
+    (_lines("power"), ()),
+    (_lines("power_import"), _lines("power_export")),
+)
+
+
 def _find(values: tuple[Value, ...], quantity: str, phase: int = 0) -> Value | None:
     """Return the value of quantity without tariff, for one phase or the total."""
     for value in values:
@@ -300,9 +380,7 @@ def _find(values: tuple[Value, ...], quantity: str, phase: int = 0) -> Value | N
     return None
 
 
-def _combine(
-    added: list[Value | None], subtracted: list[Value | None] | None = None
-) -> Value | None:
+def _combine(added: list[Value | None], subtracted: list[Value | None]) -> Value | None:
     """Return added minus subtracted as power; None if one is missing or units differ.
 
     A missing phase would give too small a total, and values of different units do
@@ -310,7 +388,7 @@ def _combine(
     """
     total = Decimal(0)
     units = set()
-    for sign, values in ((1, added), (-1, subtracted or [])):
+    for sign, values in ((1, added), (-1, subtracted)):
         for value in values:
             if value is None:
                 return None
@@ -340,17 +418,23 @@ class Record:
         phase, others import and export apart. power_import alone is not the
         total: it stays 0 W while the household feeds in.
         """
+        for added, subtracted in _POWER_SOURCES:
+            power = _combine(
+                [_find(self.values, *key) for key in added],
+                [_find(self.values, *key) for key in subtracted],
+            )
+            if power is not None:
+                return power
+        return None
 
-        def find(quantity: str, phases: tuple[int, ...] = (0,)) -> list[Value | None]:
-            return [_find(self.values, quantity, phase) for phase in phases]
+    @property
+    def sends_power(self) -> bool:
+        """Return if the meter sends any active power, also only for one phase.
 
-        lines = (1, 2, 3)
-        return (
-            _find(self.values, "power")
-            or _combine(find("power_import"), find("power_export"))
-            or _combine(find("power", lines))
-            or _combine(find("power_import", lines), find("power_export", lines))
-        )
+        A meter locked by its PIN sends none. power can still be None: from
+        power_import alone, or from one or two phases, there is no total.
+        """
+        return any(value.quantity in _POWER_QUANTITIES for value in self.values)
 
     @classmethod
     def from_json(cls, data: dict[str, Any]) -> Record:

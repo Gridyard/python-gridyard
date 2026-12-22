@@ -36,6 +36,7 @@ asyncio.run(main(input("Setup code: ")))
 | `device_info()` | `device-info` | `DeviceInfo` |
 | `state()` | `state` | `State` with the latest `Record`; values are `Decimal`, never `float` |
 | `profiles()` | `profiles` | `Catalog`, read page by page |
+| `profile_values()` | `profile-values` | `ProfileValues`: which values the active profile reads, before the meter sends them |
 | `set_profile(id)` | `profile` | returns once the device restarted with the profile |
 | `remove_profile()` | `profile` with `-` | returns once the device runs without profile |
 | `set_meter_key(key)` | `meter-key` | returns once the device restarted |
@@ -60,6 +61,21 @@ meter that sends no `power` it is derived, in this order:
 
 A sum needs all its values in one unit; a missing value or phase gives `None`. `power_import` alone gives `None`: it
 stays 0 W while the household feeds in.
+
+`profile_values()` tells which sensors to expect: `ProfileValues` lists `quantity`, `tariff`, `phase` and `required`
+of each value the active profile reads, and `profile_id`, `None` without a profile. A meter may send fewer values.
+Many send no power until they are unlocked with their PIN; then `ProfileValues.reads_power` is true and
+`Record.sends_power` false:
+
+| Property | True if |
+| --- | --- |
+| `ProfileValues.reads_power` | the profile reads `power` or `power_import`, as a total or on all of L1 to L3 |
+| `ProfileValues.total_power` | `Record.power` has a value once the meter sends all values; `power_import` alone is not enough |
+| `Record.sends_power` | the record has any `power`, `power_import` or `power_export`, also of one phase or tariff |
+
+Firmware that predates the list raises `FirmwareTooOld` without a request to the endpoint: the client reads the
+capabilities of the firmware (`gridyard.cap` in `proto-ver`) with every new session.
+`DeviceSession.supports(capability)` returns if the firmware has one.
 
 `DeviceInfo.wifi_ssid` is the name of the Wi-Fi stored on the device, `None` without one and from firmware that
 predates it. Bytes that are not valid UTF-8 and control characters arrive as U+FFFD. The library does not log it.
