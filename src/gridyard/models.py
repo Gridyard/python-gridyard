@@ -493,6 +493,8 @@ _OBIS_QUANTITIES: dict[tuple[int, int], str] = {
 # Some meters mark the present value with *0; any other *F is a past billing period.
 _OBIS = re.compile(r"(?:1-\d+:)?(\d+)\.(\d+)\.(\d+)(?:\*0)?", re.ASCII)
 _OBIS_NONE = 255
+# A profile does not read a value with a larger exponent; codes can have one.
+_EXPONENT_MAX = 9
 _OBIS_PHASE_STEP = 20
 _LINES_MAX = 3
 _TARIFF_MAX = 9
@@ -670,18 +672,20 @@ class Telegram:
         """Return the code a profile reads for value, None if there is none.
 
         Codes match as on the device: one without A-B: fits any, and only IEC 62056-21
-        compares F. The first match counts, and only if its unit fits the quantity; DLMS
-        also takes a value that comes without unit.
+        compares F. The first match counts, and only if its unit fits the quantity and
+        its exponent is within ±9; DLMS also takes a value that comes without unit.
         """
         for code in self.codes:
             if value.obis is None or code.obis is None:
                 if value.obis == code.obis and value.position == code.position:
                     return code
             elif self._same_code(value.obis, code.obis):
-                return code if self._unit_fits(value, code) else None
+                return code if self._readable(value, code) else None
         return None
 
-    def _unit_fits(self, value: ProfileValue, code: TelegramCode) -> bool:
+    def _readable(self, value: ProfileValue, code: TelegramCode) -> bool:
+        if abs(code.value.as_tuple().exponent) > _EXPONENT_MAX:
+            return False
         if value.quantity not in UNITS or (self.family == "dlms" and code.unit is None):
             return True
         return code.unit == UNITS[value.quantity]

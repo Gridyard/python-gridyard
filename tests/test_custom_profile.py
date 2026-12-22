@@ -708,6 +708,18 @@ def test_suggestions_as_read(family: str, obis: list[str]) -> None:
     assert [value.obis for value in suggested(source)] == obis
 
 
+@pytest.mark.parametrize(
+    ("exponent", "found"), [(-10, False), (-9, True), (9, True), (10, False)]
+)
+def test_find_exponent(exponent: int, *, found: bool) -> None:
+    """Test a value with an exponent that a profile does not read."""
+    entry = {"obis": "1-0:16.7.0", "unit": "W", "m": 5, "e": exponent}
+    code = TelegramCode.from_json(entry)
+    power = ProfileValue("power", 0, 0, required=False, obis="1-0:16.7.0")
+
+    assert telegram(codes=(code,)).find(power) == (code if found else None)
+
+
 def test_find_position() -> None:
     """Test a DLMS value without code is found by its position."""
     codes = tuple(TelegramCode(None, n, None, Decimal(n)) for n in (0, 3))
