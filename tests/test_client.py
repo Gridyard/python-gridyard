@@ -790,6 +790,29 @@ async def test_set_profile_lost_response(
     assert sent(device, "profile") == 1
 
 
+@pytest.mark.usefixtures("fast_restart")
+async def test_set_profile_login_interrupted(
+    gridyard_client: GridyardClient,
+    device: FakeDevice,
+    device_info: dict[str, Any],
+    device_state: dict[str, Any],
+) -> None:
+    """Test logins that another client interrupts do not end the wait."""
+
+    def profile(data: bytes) -> bytes:
+        device_info["profile"] = data.decode()
+        device.interrupted_logins = 2
+        restart(device, device_state)
+        return b"OK"
+
+    device.endpoints["profile"] = profile
+
+    await gridyard_client.set_profile("iec-apator-12ec3")
+
+    assert device.interrupted_logins == 0
+    assert sent(device, "profile") == 1
+
+
 @pytest.mark.usefixtures("fast_restart", "device_info", "device_state")
 async def test_set_profile_no_restart(
     gridyard_client: GridyardClient, device: FakeDevice
@@ -973,6 +996,28 @@ async def test_update(
     assert progress[-1] == (len(IMAGE), len(IMAGE))
     assert [sent for sent, _ in progress] == sorted(sent for sent, _ in progress)
     assert trial_polls >= 2
+
+
+@pytest.mark.usefixtures("fast_restart")
+async def test_update_login_interrupted(
+    gridyard_client: GridyardClient,
+    update_device: FakeDevice,
+    device_state: dict[str, Any],
+) -> None:
+    """Test logins that another client interrupts do not fail the update."""
+
+    def installed(version: str) -> None:
+        restart(update_device, device_state)
+        update_device.lost_responses = 1  # the session is gone
+        update_device.interrupted_logins = 2
+        device_state["state"]["firmware"] = version
+        set_update_axis(device_state, "idle", None)
+
+    update_device.on_update = installed
+
+    await gridyard_client.update(NEW_FIRMWARE, IMAGE)
+
+    assert update_device.interrupted_logins == 0
 
 
 @pytest.mark.usefixtures("fast_restart")
@@ -1449,6 +1494,26 @@ async def test_wait_for_detect_found_waits_for_restart(
     assert status.result is DetectResult.FOUND
     assert status.profile_id == "iec-apator-12ec3"
     assert device_state["state"]["boot_id"] == NEW_BOOT_ID
+
+
+@pytest.mark.usefixtures("fast_detect")
+async def test_wait_for_detect_login_interrupted(
+    gridyard_client: GridyardClient,
+    device: FakeDevice,
+    device_state: dict[str, Any],
+) -> None:
+    """Test logins that another client interrupts do not end the detection."""
+    done = detect_json(phase="done", result="same")
+    serve_detect_steps(device, device_state, [None, RUNNING, "offline", done])
+
+    def interrupt(status: DetectStatus | None) -> None:
+        if status is not None and status.result is None:
+            device.interrupted_logins = 2
+
+    status = await gridyard_client.wait_for_detect(interrupt)
+
+    assert status.result is DetectResult.SAME
+    assert device.interrupted_logins == 0
 
 
 @pytest.mark.usefixtures("fast_detect")

@@ -56,6 +56,14 @@ after a failed one. It sends the session cookie itself, so the `ClientSession` m
 predates, and `DeviceError` with one subclass per error code of the device, such as
 `ApiUnsupported` or `ConfigConflict`.
 
+The login has two steps, and each fails for its own reason:
+
+- `LoginPaused` (a `CannotConnect`): the device refused the first step. After a failed login, also of another client,
+  it takes none for 1 to 300 s, not even with the right code. Try again later.
+- `InvalidAuth`: the device refused the second step. The code is wrong, or another client started a login at the same
+  moment. With a code the user just typed, report it at once. With one that worked before, try again a few times with
+  growing waits; each failure doubles the pause of the device.
+
 `Record.power` is the total power in W, positive for import, as a `Value` of `power` without tariff and phase. For a
 meter that sends no `power` it is derived, in this order:
 

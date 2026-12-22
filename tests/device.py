@@ -60,6 +60,11 @@ class FakeDevice:
         self.lost_responses = 0
         self.slow_responses = 0
         self.slow_response_s = 0.0
+        # In the pause after a failed login the device refuses the first step.
+        self.login_paused = False
+        # Logins that another client interrupts between the two steps.
+        self.interrupted_logins = 0
+        self.slow_proof_s = 0.0
         self.proto_ver = PROTO_VER
         self.restart_pending = False
         # Update: offer from update-begin, single-use token, what POST /update got.
@@ -92,6 +97,8 @@ class FakeDevice:
             response_body = self._dispatch(endpoint, body)
         except DeviceFailureError:
             return _close_without_response(request)
+        if endpoint == "prov-session" and self._cipher is not None:
+            await asyncio.sleep(self.slow_proof_s)
         if endpoint in self.endpoints and self.lost_responses:
             self.lost_responses -= 1
             return _close_without_response(request)
@@ -155,11 +162,17 @@ class FakeDevice:
         request = session_pb2.SessionData()
         request.ParseFromString(body)
         if request.sec2.msg == sec2_pb2.S2Session_Command0:
+            if self.login_paused:
+                raise DeviceFailureError
             return self._command0(request.sec2.sc0)
         if (
             request.sec2.msg == sec2_pb2.S2Session_Command1
             and self._handshake is not None
         ):
+            if self.interrupted_logins:
+                self.interrupted_logins -= 1
+                self._handshake = None
+                raise DeviceFailureError
             return self._command1(request.sec2.sc1)
         raise DeviceFailureError
 

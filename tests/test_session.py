@@ -15,6 +15,7 @@ from gridyard import (
     FirmwareTooOld,
     GridyardError,
     InvalidAuth,
+    LoginPaused,
     SessionLost,
 )
 
@@ -42,6 +43,68 @@ async def test_wrong_setup_code(make_session: Callable[..., DeviceSession]) -> N
 
     with pytest.raises(InvalidAuth):
         await session.connect()
+
+
+@pytest.mark.parametrize("setup_code", [SETUP_CODE, "AAAABBBBCCCD"])
+async def test_login_paused(
+    make_session: Callable[..., DeviceSession], device: FakeDevice, setup_code: str
+) -> None:
+    """Test a refused first step says nothing about the code, right or wrong."""
+    device.login_paused = True
+    session = make_session(setup_code)
+
+    with pytest.raises(LoginPaused) as error:
+        await session.connect()
+
+    assert isinstance(error.value, CannotConnect)
+    assert not isinstance(error.value, InvalidAuth)
+
+
+async def test_login_after_pause(
+    make_session: Callable[..., DeviceSession], device: FakeDevice
+) -> None:
+    """Test a session that worked before logs in again once the pause is over."""
+    session = make_session()
+    await session.connect()
+    device.lost_responses = 1
+    device.login_paused = True
+
+    with pytest.raises(LoginPaused):
+        await session.request("echo", DATA)
+    device.login_paused = False
+
+    assert await session.request("echo", DATA) == DATA
+
+
+async def test_login_interrupted(
+    make_session: Callable[..., DeviceSession], device: FakeDevice
+) -> None:
+    """Test a refused second step is a rejected code, and the next login works.
+
+    The client cannot tell a wrong code from another login in between, not even with a
+    code that worked before; the caller decides how often to try.
+    """
+    session = make_session()
+    await session.connect()
+    device.lost_responses = 1
+    device.interrupted_logins = 1
+
+    with pytest.raises(InvalidAuth):
+        await session.request("echo", DATA)
+
+    assert await session.request("echo", DATA) == DATA
+
+
+async def test_login_timeout(
+    make_session: Callable[..., DeviceSession], device: FakeDevice
+) -> None:
+    """Test no answer to the second step in time is not a rejected code."""
+    device.slow_proof_s = TIMEOUT_S * 2
+
+    with pytest.raises(CannotConnect) as error:
+        await make_session().connect()
+
+    assert not isinstance(error.value, LoginPaused)
 
 
 async def test_setup_code_with_leading_zero_digest(
@@ -135,8 +198,10 @@ async def test_cannot_connect(
         websession, "127.0.0.1", SETUP_CODE, port=unused_tcp_port, timeout=TIMEOUT_S
     )
 
-    with pytest.raises(CannotConnect):
+    with pytest.raises(CannotConnect) as error:
         await session.connect()
+
+    assert not isinstance(error.value, LoginPaused)
 
 
 async def test_cookie_jar_rejected() -> None:

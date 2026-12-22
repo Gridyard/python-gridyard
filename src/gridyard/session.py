@@ -21,6 +21,7 @@ from .exceptions import (
     FirmwareTooOld,
     GridyardError,
     InvalidAuth,
+    LoginPaused,
     SessionLost,
     invalid_response,
 )
@@ -41,6 +42,10 @@ HEADERS = {
 
 class _TransportError(Exception):
     """A request got no valid response; the session is no longer usable."""
+
+
+class _ConnectionClosed(_TransportError):
+    """The device closed the connection without a response: it refused the request."""
 
 
 class _EndpointMissing(_TransportError):
@@ -166,6 +171,10 @@ class DeviceSession:
         command0 = await asyncio.to_thread(security.security_session, None)
         try:
             response0 = await self._post("prov-session", command0.encode("latin-1"))
+        except _ConnectionClosed as err:
+            # No proof was sent yet, so this says nothing about the setup code.
+            msg = f"device takes no login right now: {err}"
+            raise LoginPaused(msg) from err
         except _TransportError as err:
             raise CannotConnect(str(err)) from err
 
@@ -178,11 +187,12 @@ class DeviceSession:
             raise GridyardError(msg) from err
         try:
             response1 = await self._post("prov-session", command1.encode("latin-1"))
-        except _TransportError as err:
-            # The device closes the connection without a response when the client
-            # proof does not match.
+        except _ConnectionClosed as err:
+            # The client proof does not match, or another login came in between.
             msg = f"device rejected the setup code: {err}"
             raise InvalidAuth(msg) from err
+        except _TransportError as err:
+            raise CannotConnect(str(err)) from err
 
         try:
             await asyncio.to_thread(
@@ -225,6 +235,8 @@ class DeviceSession:
                 body = await response.read()
         except (aiohttp.ClientError, TimeoutError) as err:
             msg = f"{endpoint}: {type(err).__name__}: {err}"
+            if _closed_by_device(err):
+                raise _ConnectionClosed(msg) from err
             raise _TransportError(msg) from err
         if status == HTTPStatus.NOT_FOUND:
             msg = f"{endpoint}: HTTP {status}"
@@ -235,6 +247,16 @@ class DeviceSession:
         if set_cookie is not None:
             self._cookie = set_cookie.split(";", 1)[0]
         return body
+
+
+def _closed_by_device(err: Exception) -> bool:
+    """Return if the connection was up and ended without a response."""
+    return isinstance(
+        err,
+        aiohttp.ServerDisconnectedError
+        | aiohttp.ClientOSError
+        | aiohttp.ClientConnectionResetError,
+    ) and not isinstance(err, aiohttp.ClientConnectorError)
 
 
 def _check_versions(response: bytes) -> tuple[int, frozenset[str]]:

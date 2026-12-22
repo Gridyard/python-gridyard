@@ -14,6 +14,7 @@ from .exceptions import (
     CannotConnect,
     FirmwareTooOld,
     GridyardError,
+    InvalidAuth,
     ProfileUnknown,
     SessionLost,
     UpdateFellBack,
@@ -58,6 +59,10 @@ DETECT_POLL_INTERVAL_S = 3.0
 DETECT_TIMEOUT_S = 200.0
 # A list that changes while it is read page by page is read again from the start.
 PAGED_ATTEMPTS = 3
+# Errors that do not end the wait for a device that restarts, detects or updates. The
+# setup code worked right before, so another client caused a rejected login; the pause
+# of the device after each one spaces the next attempts.
+WAIT_ERRORS = (CannotConnect, InvalidAuth, SessionLost)
 
 
 class GridyardClient:
@@ -242,7 +247,7 @@ class GridyardClient:
             await asyncio.sleep(DETECT_POLL_INTERVAL_S)
             try:
                 state = await self.state()
-            except CannotConnect, SessionLost:
+            except WAIT_ERRORS:
                 continue
             status = state.detect
             restarted = state.boot_id != boot_id
@@ -306,7 +311,7 @@ class GridyardClient:
             await asyncio.sleep(RESTART_POLL_INTERVAL_S)
             try:
                 state = await self.state()
-            except CannotConnect, SessionLost:
+            except WAIT_ERRORS:
                 continue
             if state.boot_id == boot_id:
                 continue
@@ -349,7 +354,7 @@ class GridyardClient:
             await asyncio.sleep(RESTART_POLL_INTERVAL_S)
             try:
                 state = await self.state()
-            except CannotConnect, SessionLost:
+            except WAIT_ERRORS:
                 continue
             if state.boot_id != boot_id:
                 return await self.device_info()

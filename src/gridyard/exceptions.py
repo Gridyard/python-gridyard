@@ -14,8 +14,19 @@ class CannotConnect(GridyardError):
     """The device cannot be reached or did not answer."""
 
 
+class LoginPaused(CannotConnect):
+    """The device takes no login right now, whatever the setup code; try again later.
+
+    After a failed login, also of another client, it pauses for 1 to 300 s.
+    """
+
+
 class InvalidAuth(GridyardError):
-    """The device rejected the setup code."""
+    """The device rejected the setup code.
+
+    A login also fails like this if another client starts one at the same moment. With
+    a code that worked before, try again a few times before asking the user for it.
+    """
 
 
 class SessionLost(GridyardError):
