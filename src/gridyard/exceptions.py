@@ -37,6 +37,10 @@ class FirmwareTooOld(GridyardError):
     """The firmware of the device predates the request; an update adds it."""
 
 
+class CustomProfileChanged(GridyardError):
+    """The device stores another custom profile than the one to delete."""
+
+
 class UpdateFellBack(GridyardError):
     """The device did not confirm the new firmware and runs the previous one again.
 

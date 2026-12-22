@@ -13,12 +13,16 @@ from gridyard import (
     ConfigConflict,
     ConfigInvalid,
     CustomProfile,
+    CustomProfileChanged,
     GridyardClient,
     GridyardError,
+    ProfileDefinition,
+    ProfileUnknown,
     ProfileValue,
     Telegram,
     TelegramCode,
     client,
+    custom_model_valid,
 )
 
 from .conftest import SETUP_CODE, TIMEOUT_S, load_fixture
@@ -114,6 +118,8 @@ async def test_telegram(gridyard_client: GridyardClient, device: FakeDevice) -> 
     assert not telegram.encrypted
     assert not telegram.locked
     assert not telegram.truncated
+    assert telegram.age_ms == 5120
+    assert telegram.sends_power
     assert len(telegram.codes) == 5
     assert telegram.codes[0] == TelegramCode(
         "1-0:1.8.0", None, "Wh", Decimal("12345678.9")
@@ -191,11 +197,11 @@ async def test_telegram_malformed(
         await gridyard_client.telegram()
 
 
-@pytest.mark.parametrize("missing", ["codes", "custom-profile"])
+@pytest.mark.parametrize("missing", ["codes", "custom-profile", "profile-values"])
 async def test_supports_custom_profiles(
     gridyard_client: GridyardClient, device: FakeDevice, missing: str
 ) -> None:
-    """Test both capabilities are needed."""
+    """Test all three capabilities are needed."""
     assert await gridyard_client.supports_custom_profiles()
 
     versions = load_fixture("proto-ver.local.response")
@@ -267,6 +273,7 @@ def test_suggestion(
 def telegram(*obis: str, **changes: Any) -> Telegram:
     """Return a telegram with codes in Wh or W."""
     fields: dict[str, Any] = {
+        "age_ms": 500,
         "family": "sml",
         "serial": {"baud": 9600, "format": "8N1"},
         "request": None,
@@ -454,7 +461,7 @@ async def test_delete_custom_profile(
         store.info["profile"] = "sml-ebz-dd3"
         store.state["state"]["profile"]["id"] = "sml-ebz-dd3"
 
-    await gridyard_client.delete_custom_profile()
+    await gridyard_client.delete_custom_profile(CUSTOM)
 
     assert await gridyard_client.custom_profile() is None
     assert store.restarts == (2 if active else 1)
@@ -466,6 +473,258 @@ async def test_delete_custom_profile_without_one(
     gridyard_client: GridyardClient, store: ProfileStore
 ) -> None:
     """Test nothing is sent without a custom profile."""
-    await gridyard_client.delete_custom_profile()
+    await gridyard_client.delete_custom_profile(CUSTOM)
 
     assert store.definitions == []
+
+
+async def test_delete_other_custom_profile(
+    gridyard_client: GridyardClient, store: ProfileStore
+) -> None:
+    """Test a profile stored in the meantime, such as by the app, is not deleted."""
+    store.stored = {"id": "custom-0123456789abcdef", "model": "Garage"}
+
+    with pytest.raises(CustomProfileChanged):
+        await gridyard_client.delete_custom_profile(CUSTOM)
+
+    assert store.definitions == []
+
+
+async def test_delete_custom_profile_waits_for_restart(
+    gridyard_client: GridyardClient, device: FakeDevice, store: ProfileStore
+) -> None:
+    """Test it returns after the restart: until then the device reads as before."""
+    await gridyard_client.set_custom_profile({"model": "Keller"})
+    restart = store.restart
+    pending: list[str] = []
+    store.restart = pending.append
+    polls = 0
+
+    def state(_data: bytes) -> bytes:
+        nonlocal polls
+        polls += bool(pending)
+        if polls == 3:
+            restart(pending.pop())
+        return json.dumps(store.state).encode()
+
+    device.endpoints["state"] = state
+
+    await gridyard_client.delete_custom_profile(CUSTOM)
+
+    assert polls == 3
+    assert (await gridyard_client.device_info()).profile_id is None
+
+
+READING = {
+    "family": "sml",
+    "serial": {"baud": 9600, "format": "8N1"},
+    "quirks": {"direction": {"status": "1-0:1.8.0", "bit": 11}},
+}
+
+
+async def test_profile_definition(
+    gridyard_client: GridyardClient, device: FakeDevice
+) -> None:
+    """Test an unchanged edit gives back all that the device reported, on all pages."""
+    response = load_fixture("profile-values.response")
+    response["values"][3]["quantity"] = "of-newer-firmware"
+    requests: list[dict[str, Any]] = []
+
+    def values(data: bytes) -> bytes:
+        request = json.loads(data)
+        requests.append(request)
+        offset = request["offset"]
+        page = {"offset": offset, "values": response["values"][offset : offset + 3]}
+        return json.dumps({**response, **page}).encode()
+
+    device.endpoints["profile-values"] = values
+
+    definition = await gridyard_client.profile_definition(CUSTOM)
+
+    assert requests == [
+        {"api": 1, "profile": CUSTOM, "offset": 0},
+        {"api": 1, "profile": CUSTOM, "offset": 3},
+    ]
+    assert definition.profile_id == CUSTOM
+    assert definition.family == "sml"
+    assert definition.interval_s == 0
+    assert definition.edit("Keller", definition.values) == {
+        "model": "Keller",
+        **READING,
+        "values": response["values"],
+    }
+
+
+async def test_profile_definition_unknown(
+    gridyard_client: GridyardClient, device: FakeDevice
+) -> None:
+    """Test a profile the device does not have."""
+    device.endpoints["profile-values"] = answer(
+        {"api": 1, "error": "PROFILE_UNKNOWN", "retryable": False}
+    )
+
+    with pytest.raises(ProfileUnknown):
+        await gridyard_client.profile_definition(CUSTOM)
+
+
+def stored_profile(reading: dict[str, Any], *values: ProfileValue) -> ProfileDefinition:
+    """Return a profile that reads the meter reading and values."""
+    energy = ProfileValue("energy_import", 0, 0, required=True, obis="1-0:1.8.0")
+    return ProfileDefinition(CUSTOM, reading, (energy, *values))
+
+
+def test_edit_keeps_what_the_library_would_not_choose() -> None:
+    """Test interval, position, own mapping and marks survive; the name changes."""
+    reading = {
+        "family": "iec62056-21",
+        "serial": {"baud": 9600, "format": "7E1"},
+        "request": {"interval_s": 900, "start_baud": 300, "ack": "050"},
+    }
+    export = ProfileValue("energy_export", 0, 0, required=False, obis="1-0:2.8.0")
+    power = ProfileValue("power", 0, 0, required=True, obis="1-0:1.7.0")
+    profile = stored_profile(reading, export, power)
+    tariff, voltage = suggested(
+        telegram(
+            codes=(
+                TelegramCode("1-0:1.8.1", None, "Wh", Decimal(1)),
+                TelegramCode("1-0:32.7.0", None, "V", Decimal(230)),
+            )
+        )
+    )
+
+    assert profile.interval_s == 900
+    assert profile.edit("Neu", (*profile.values, tariff, voltage)) == {
+        "model": "Neu",
+        **reading,
+        "values": [
+            {"quantity": "energy_import", "required": True, "obis": "1-0:1.8.0"},
+            {"quantity": "energy_export", "obis": "1-0:2.8.0"},
+            {"quantity": "power", "required": True, "obis": "1-0:1.7.0"},
+            {
+                "quantity": "energy_import",
+                "tariff": 1,
+                "required": True,
+                "obis": "1-0:1.8.1",
+            },
+            {"quantity": "voltage", "phase": 1, "obis": "1-0:32.7.0"},
+        ],
+    }
+
+
+def test_edit_required() -> None:
+    """Test a profile always has a required value, and at most 8."""
+    power = ProfileValue("power", 0, 0, required=False, obis="1-0:16.7.0")
+    profile = stored_profile(READING, power)
+    readings = suggested(telegram(*(f"1-0:2.8.{tariff}" for tariff in range(9))))
+
+    only_power = profile.edit("Neu", [power])["values"]
+    assert [value.get("required") for value in only_power] == [True]
+    many = profile.edit("Neu", [*reversed(readings), *profile.values])["values"]
+    required = [value["obis"] for value in many if value.get("required")]
+    assert len(required) == 8
+    assert "1-0:1.8.0" in required
+    assert "1-0:2.8.0" in required
+    assert "1-0:2.8.8" not in required
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        (ProfileValue("power", 0, 0, required=False, obis="1-0:16.7.0"), True),
+        (ProfileValue("power", 0, 1, required=False, obis="1-0:36.7.0"), False),
+    ],
+    ids=["total", "phase"],
+)
+def test_edit_direction(case: tuple[ProfileValue, bool]) -> None:
+    """Test the direction bit goes with the total power: the device wants both."""
+    value, kept = case
+    profile = stored_profile(READING, value)
+
+    assert ("quirks" in profile.edit("Neu", profile.values)) is kept
+    assert "quirks" in profile.reading
+
+
+# Value a profile reads, family, code of the meter, and whether the device takes it.
+MATCHES = {
+    "same": ("1-0:16.7.0", "sml", "1-0:16.7.0", True),
+    "no-medium-in-profile": ("16.7.0", "iec62056-21", "1-0:16.7.0", True),
+    "no-medium-in-telegram": ("1-0:16.7.0", "iec62056-21", "16.7.0", True),
+    "other-medium": ("1-0:16.7.0", "sml", "1-1:16.7.0", False),
+    "other-code": ("1-0:16.7.0", "sml", "1-0:36.7.0", False),
+    "default-f": ("1-0:16.7.0", "iec62056-21", "1-0:16.7.0*255", True),
+    "billing-period": ("1-0:16.7.0", "iec62056-21", "1-0:16.7.0*1", False),
+    "dlms-ignores-f": ("1-0:16.7.0", "dlms", "1-0:16.7.0*1", True),
+}
+
+
+@pytest.mark.parametrize("case", MATCHES.values(), ids=MATCHES.keys())
+def test_find(case: tuple[str, str, str, bool]) -> None:
+    """Test a value finds its code as on the device (meter_obis_match)."""
+    obis, family, sent, found = case
+    source = telegram(sent, family=family)
+    value = ProfileValue("power", 0, 0, required=False, obis=obis)
+
+    assert source.find(value) == (source.codes[0] if found else None)
+
+
+def test_find_first_with_unit() -> None:
+    """Test only the first code counts, and not with the unit of another quantity."""
+    first = TelegramCode("1-0:16.7.0", None, "W", Decimal(1))
+    second = TelegramCode("1-0:16.7.0", None, "W", Decimal(2))
+    varh = TelegramCode("1-0:16.7.0", None, "varh", Decimal(3))
+    power = ProfileValue("power", 0, 0, required=False, obis="1-0:16.7.0")
+
+    assert telegram(codes=(first, second)).find(power) == first
+    assert telegram(codes=(varh, first)).find(power) is None
+    unknown = ProfileValue("newer", 0, 0, required=False, obis="1-0:16.7.0")
+    assert telegram(codes=(varh, first)).find(unknown) == varh
+
+
+def test_find_position() -> None:
+    """Test a DLMS value without code is found by its position."""
+    codes = tuple(TelegramCode(None, n, None, Decimal(n)) for n in (0, 3))
+    source = telegram(family="dlms", codes=codes)
+
+    def value(position: int) -> ProfileValue:
+        return ProfileValue("power", 0, 0, required=False, position=position)
+
+    assert source.find(value(3)) == codes[1]
+    assert source.find(value(1)) is None
+
+
+@pytest.mark.parametrize(
+    ("codes", "sends_power"),
+    [
+        (["1-0:1.8.0", "1-0:16.7.0"], True),
+        (["1-0:1.8.0", "1-0:36.7.0"], True),
+        (["1-0:1.8.0", "1-0:2.7.0"], True),
+        (["1-0:1.8.0", "1-0:1.6.0"], False),
+        (["1-0:1.8.0"], False),
+        ([], False),
+    ],
+)
+def test_telegram_sends_power(codes: list[str], *, sends_power: bool) -> None:
+    """Test a locked meter sends no power; its peak (1.6.0) is none a profile reads."""
+    assert telegram(*codes).sends_power is sends_power
+
+
+@pytest.mark.parametrize(
+    ("model", "valid"),
+    [
+        ("Hauszähler Keller", True),
+        ("x" * 100, True),
+        ("ä" * 50, True),
+        ("ä" * 51, False),
+        ("x" * 101, False),
+        ("", False),
+        ('Zähler "Keller"', False),
+        ("Keller\\Garage", False),
+        ("Keller\n", False),
+        ("Keller\x7f", False),
+        ("0123456789abcdefABCDEF012345678", True),
+        ("0123456789abcdefABCDEF0123456789", False),
+    ],
+)
+def test_custom_model_valid(model: str, *, valid: bool) -> None:
+    """Test the limits of the contract for a name, counted in bytes."""
+    assert custom_model_valid(model) is valid

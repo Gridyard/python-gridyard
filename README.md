@@ -41,7 +41,8 @@ asyncio.run(main(input("Setup code: ")))
 | `telegram()` | `codes` | `Telegram`: all codes the meter sends, with unit and value; `None` before the first telegram |
 | `custom_profile()` | `custom-profile` | `CustomProfile` (`id`, `model`) stored on the device, or `None` |
 | `set_custom_profile(definition)` | `custom-profile` | stores and selects a custom profile; returns it once the device reads with it |
-| `delete_custom_profile()` | `custom-profile` | returns once the device runs without the custom profile |
+| `profile_definition(id)` | `profile-values` | `ProfileDefinition`: all that a profile reads and how, to edit the custom one |
+| `delete_custom_profile(id)` | `custom-profile` | returns once the device runs without it; `CustomProfileChanged` if it stores another one |
 | `remove_profile()` | `profile` with `-` | returns once the device runs without profile |
 | `set_meter_key(key)` | `meter-key` | returns once the device restarted |
 | `detect()` | `detect` | starts a meter detection on the device, at most 3 min |
@@ -96,9 +97,8 @@ profile is active, and `set_profile()` with its ID selects it again.
 
 ```python
 if await client.supports_custom_profiles():
-    telegram = (
-        await client.telegram()
-    )  # from the active profile or the latest detection
+    # From the active profile or the latest detection.
+    telegram = await client.telegram()
     if telegram is not None and not telegram.locked:
         values = [value for value, code in telegram.suggestions]
         await client.set_custom_profile(
@@ -111,9 +111,25 @@ if await client.supports_custom_profiles():
   `Telegram.codes`. To read them, make a `ProfileValue` yourself.
 - `Telegram.definition(model, values)` takes at most 16 values (`PROFILE_VALUES_MAX`). Meter readings become required
   values, so a record without them is `PARTIAL`; power does not, since many meters hide it until the PIN is entered.
+- **Before you create a profile:** `telegram.sends_power` is false for a meter locked by its PIN. The profile would
+  never read power, not even after the PIN. `telegram.age_ms` tells how old the telegram is; `detect()` gets a new one.
+  Some meters send power without a sign and the direction only as a bit; the library does not suggest that bit yet.
 - `telegram.locked`: the telegram is encrypted and the meter key is missing or wrong; set it with `set_meter_key()`.
 - The device checks the definition. A rejected one raises `ConfigInvalid` with `field`, such as `model` or
-  `values.3.obis`.
+  `values.3.obis`. `custom_model_valid()` checks a name before.
+
+To change the stored profile, start from its definition, not from a telegram, which has only what the meter sends right
+now. `ProfileDefinition.edit()` keeps everything else: interval, direction bit, own mappings and required values.
+
+```python
+stored = await client.custom_profile()
+if stored is not None:
+    definition = await client.profile_definition(stored.id)
+    values = [value for value in definition.values if value.quantity != "voltage"]
+    await client.set_custom_profile(definition.edit(stored.model, values))
+```
+
+`Telegram.find(value)` returns the code a value of a profile reads, `None` if the meter does not send it.
 
 `DeviceInfo.wifi_ssid` is the name of the Wi-Fi stored on the device, `None` without one and from firmware that
 predates it. Bytes that are not valid UTF-8 and control characters arrive as U+FFFD. The library does not log it.

@@ -4,6 +4,7 @@ import hashlib
 import json
 from collections.abc import Awaitable, Callable
 from typing import Any
+from unittest.mock import MagicMock, patch
 
 import aiohttp
 import pytest
@@ -93,6 +94,46 @@ async def test_login_interrupted(
         await session.request("echo", DATA)
 
     assert await session.request("echo", DATA) == DATA
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (aiohttp.ServerDisconnectedError(), InvalidAuth),
+        (aiohttp.ClientOSError(104, "Connection reset by peer"), InvalidAuth),
+        (aiohttp.ClientConnectionResetError("closing"), InvalidAuth),
+        (
+            aiohttp.ClientConnectorError(MagicMock(), OSError(113, "No route to host")),
+            CannotConnect,
+        ),
+        (aiohttp.ServerTimeoutError("read"), CannotConnect),
+        (aiohttp.ClientPayloadError("incomplete"), CannotConnect),
+    ],
+    ids=lambda value: getattr(value, "__name__", type(value).__name__),
+)
+async def test_second_step_errors(
+    make_session: Callable[..., DeviceSession],
+    websession: aiohttp.ClientSession,
+    error: Exception,
+    expected: type[GridyardError],
+) -> None:
+    """Test only a connection the device closed is a rejected code."""
+    post = websession.post
+    steps = iter([None, None, error])  # proto-ver and the first step work
+
+    def failing_post(*args: Any, **kwargs: Any) -> Any:
+        step_error = next(steps)
+        if step_error is not None:
+            raise step_error
+        return post(*args, **kwargs)
+
+    with (
+        patch.object(websession, "post", failing_post),
+        pytest.raises(GridyardError) as raised,
+    ):
+        await make_session().connect()
+
+    assert type(raised.value) is expected
 
 
 async def test_login_timeout(

@@ -499,8 +499,57 @@ _TARIFF_MAX = 9
 # Angle of the current to the voltage of the same line, by group E of 81.7.
 _OBIS_ANGLES = (81, 7)
 _ANGLE_LINES = {4: 1, 15: 2, 26: 3}
+# Name of a custom profile: UTF-8 bytes, and hex characters in a row, so that no meter
+# key ends up in it.
+_MODEL_BYTES_MAX = 100
+_MODEL_FORBIDDEN = re.compile(r"""["\\\x00-\x1f\x7f-\x9f]|[0-9A-Fa-f]{32}""")
 # Meter readings: what the catalog requires. Power is missing until the PIN is entered.
 _READINGS = frozenset({"energy_import", "energy_export"})
+
+
+def custom_model_valid(model: str) -> bool:
+    """Return if the device takes the name for a custom profile.
+
+    It allows 1 to 100 bytes of UTF-8 without quotation marks, backslashes and control
+    characters, and no 32 hex characters in a row, which could be a meter key.
+    """
+    return (
+        0 < len(model.encode()) <= _MODEL_BYTES_MAX
+        and _MODEL_FORBIDDEN.search(model) is None
+    )
+
+
+def _obis_groups(obis: str) -> tuple[tuple[str, ...] | None, tuple[int, ...], int]:
+    """Return A and B (None if missing), C to E, and F (255 if missing)."""
+    medium, _, rest = obis.rpartition(":")
+    code, _, group_f = rest.partition("*")
+    return (
+        tuple(medium.split("-")) if medium else None,
+        tuple(map(int, code.split("."))),
+        int(group_f) if group_f else _OBIS_NONE,
+    )
+
+
+def _values_json(
+    values: Sequence[ProfileValue], stored: Sequence[ProfileValue] = ()
+) -> list[dict[str, Any]]:
+    """Return the values of a definition, with the required ones marked.
+
+    Values of the stored profile keep their mark. New meter readings get it, totals
+    first, up to the limit of the device. Without any the first value gets it, since a
+    profile needs one.
+    """
+    readings = sorted(
+        (
+            value
+            for value in values
+            if value not in stored and value.quantity in _READINGS and not value.phase
+        ),
+        key=lambda value: value.tariff,
+    )
+    kept = [value for value in values if value in stored and value.required]
+    required = (kept + readings)[:_REQUIRED_MAX] or values[:1]
+    return [replace(value, required=value in required).to_json() for value in values]
 
 
 @dataclass(frozen=True, slots=True)
@@ -557,9 +606,11 @@ class Telegram:
 
     serial and request say how the telegram arrived, as in a definition. locked: the
     telegram is encrypted and the meter key is missing or wrong, so there are no
-    codes. truncated: the meter may send more codes than the device reads.
+    codes. truncated: the meter may send more codes than the device reads. age_ms: how
+    long ago it arrived; one of a detection stays until the next.
     """
 
+    age_ms: int
     family: str
     serial: dict[str, Any]
     request: dict[str, Any] | None
@@ -573,6 +624,7 @@ class Telegram:
     ) -> Telegram:
         """Parse the first codes page; codes are those of all pages."""
         return cls(
+            age_ms=data["age_ms"],
             family=data["family"],
             serial=data["serial"],
             request=data.get("request"),
@@ -601,34 +653,114 @@ class Telegram:
                 found.setdefault(key, (value, code))
         return tuple(found.values())
 
+    @property
+    def sends_power(self) -> bool:
+        """Return if a profile can read active power from it, also only for one phase.
+
+        A meter locked by its PIN sends none; a profile made from this telegram would
+        never read it, not even after the PIN.
+        """
+        return any(
+            value.quantity in _POWER_QUANTITIES for value, _code in self.suggestions
+        )
+
+    def find(self, value: ProfileValue) -> TelegramCode | None:
+        """Return the code a profile reads for value, None if there is none.
+
+        Codes match as on the device: one without A-B: fits any, and DLMS ignores F. The
+        first match counts, and only if its unit fits the quantity.
+        """
+        for code in self.codes:
+            if value.obis is None or code.obis is None:
+                if value.obis == code.obis and value.position == code.position:
+                    return code
+            elif self._same_code(value.obis, code.obis):
+                known = value.quantity in UNITS
+                fits = not known or code.unit == UNITS[value.quantity]
+                return code if fits else None
+        return None
+
+    def _same_code(self, wanted: str, sent: str) -> bool:
+        medium, code, group_f = _obis_groups(wanted)
+        sent_medium, sent_code, sent_f = _obis_groups(sent)
+        return (
+            code == sent_code
+            and (medium is None or sent_medium is None or medium == sent_medium)
+            and (self.family == "dlms" or group_f == sent_f)
+        )
+
     def definition(self, model: str, values: Sequence[ProfileValue]) -> dict[str, Any]:
-        """Return the definition of a custom profile that reads values.
+        """Return the definition of a new custom profile that reads values.
 
         Meter readings are required, totals first, up to the limit of the device.
         Without one the first value is, since a profile needs one.
         """
-        readings = sorted(
-            (
-                value
-                for value in values
-                if value.quantity in _READINGS and not value.phase
-            ),
-            key=lambda value: value.tariff,
-        )
-        required = readings[:_REQUIRED_MAX] or values[:1]
         definition: dict[str, Any] = {
             "model": model,
             "family": self.family,
             "serial": self.serial,
-            "values": [
-                replace(value, required=value in required).to_json() for value in values
-            ],
+            "values": _values_json(values),
         }
         if self.request is not None:
             definition["request"] = {**self.request, "interval_s": _REQUEST_INTERVAL_S}
         if self.encrypted:
             definition["encrypted"] = True
         return definition
+
+
+# Fields of a profile-values page that do not belong to the definition.
+_PAGE_FIELDS = frozenset({"api", "profile", "total", "offset", "values"})
+# The value whose sign quirks.direction sets.
+_DIRECTED = ("power", 0, 0)
+
+
+@dataclass(frozen=True, slots=True)
+class ProfileDefinition:
+    """All that a profile reads and how, the base to edit a custom profile.
+
+    reading has the fields of a definition besides model and values: family, serial,
+    request, encrypted and quirks. values also has those with a quantity this library
+    does not know, so that an edit does not lose them.
+    """
+
+    profile_id: str
+    reading: dict[str, Any]
+    values: tuple[ProfileValue, ...]
+
+    @classmethod
+    def from_json(
+        cls, data: dict[str, Any], values: tuple[ProfileValue, ...]
+    ) -> ProfileDefinition:
+        """Parse the first profile-values page; values are those of all pages."""
+        reading = {name: data[name] for name in data.keys() - _PAGE_FIELDS}
+        return cls(profile_id=data["profile"], reading=reading, values=values)
+
+    @property
+    def family(self) -> str:
+        """Return the protocol of the meter, as in Telegram."""
+        return str(self.reading["family"])
+
+    @property
+    def interval_s(self) -> int:
+        """Return how often the device asks the meter, 0 if it sends by itself."""
+        return int(self.reading.get("request", {}).get("interval_s", 0))
+
+    def edit(self, model: str, values: Sequence[ProfileValue]) -> dict[str, Any]:
+        """Return the definition with this name and these values.
+
+        Everything else stays, also which values are required. Values can come from
+        this profile and from Telegram.suggestions. The direction bit goes with the
+        total power, since the device takes it only for that.
+        """
+        reading = dict(self.reading)
+        keys = {(value.quantity, value.tariff, value.phase) for value in values}
+        if "quirks" in reading and _DIRECTED not in keys:
+            quirks = {
+                k: v for k, v in reading.pop("quirks").items() if k != "direction"
+            }
+            if quirks:
+                reading["quirks"] = quirks
+        return {**reading, "model": model, "values": _values_json(values, self.values)}
 
 
 @dataclass(frozen=True, slots=True)

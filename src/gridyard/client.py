@@ -12,6 +12,7 @@ import aiohttp
 from .exceptions import (
     ApiUnsupported,
     CannotConnect,
+    CustomProfileChanged,
     FirmwareTooOld,
     GridyardError,
     InvalidAuth,
@@ -30,6 +31,7 @@ from .models import (
     DetectStatus,
     DeviceInfo,
     Profile,
+    ProfileDefinition,
     ProfileValue,
     ProfileValues,
     State,
@@ -125,11 +127,28 @@ class GridyardClient:
                 values=tuple(value for value in values if value.quantity in UNITS),
             )
 
+    async def profile_definition(self, profile_id: str) -> ProfileDefinition:
+        """Read all that a profile reads and how: the base to edit the custom one.
+
+        Takes any profile of the catalog and the custom profile of the device, also
+        while another one is active; any other ID raises ProfileUnknown.
+        """
+        page, values = await self._pages(
+            "profile-values",
+            "profile",
+            "values",
+            ProfileValue.from_json,
+            {"profile": profile_id},
+        )
+        with invalid_response("profile-values"):
+            return ProfileDefinition.from_json(page, values)
+
     async def supports_custom_profiles(self) -> bool:
         """Return if telegram() and the methods for a custom profile work."""
-        return await self._session.supports("codes") and await self._session.supports(
-            "custom-profile"
-        )
+        for capability in ("codes", "custom-profile", "profile-values"):
+            if not await self._session.supports(capability):
+                return False
+        return True
 
     async def telegram(self) -> Telegram | None:
         """Read all codes of the latest telegram; None before the first one.
@@ -153,7 +172,8 @@ class GridyardClient:
     async def set_custom_profile(self, definition: dict[str, Any]) -> CustomProfile:
         """Store a custom profile and select it; return once the device reads with it.
 
-        Telegram.definition() makes the definition. It replaces the custom profile
+        Telegram.definition() makes the definition of a new profile,
+        ProfileDefinition.edit() that of a changed one. It replaces the custom profile
         the device had. A rejected one raises ConfigInvalid with the field.
         """
         state = await self.state()
@@ -172,15 +192,19 @@ class GridyardClient:
             raise GridyardError(msg)
         return stored
 
-    async def delete_custom_profile(self) -> None:
-        """Delete the custom profile; return once the device runs without it.
+    async def delete_custom_profile(self, profile_id: str) -> None:
+        """Delete this custom profile; return once the device runs without it.
 
-        If it is active, the device restarts and has no profile afterwards.
+        If it is active, the device restarts and has no profile afterwards. If the
+        device stores another one by now, CustomProfileChanged says so and that stays.
         """
         state = await self.state()
         stored = await self.custom_profile()
         if stored is None:
             return
+        if stored.id != profile_id:
+            msg = f"custom-profile: the device stores {stored.id}, not {profile_id}"
+            raise CustomProfileChanged(msg)
         with contextlib.suppress(SessionLost):
             await self._json("custom-profile", {"definition": None}, idempotent=False)
         if state.profile_id == stored.id:
@@ -367,14 +391,19 @@ class GridyardClient:
         id_field: str,
         list_field: str,
         parse: Callable[[dict[str, Any]], T],
+        request: dict[str, Any] | None = None,
     ) -> tuple[dict[str, Any], tuple[T, ...]]:
         """Read a list page by page and return its first page and all entries.
+
+        request has the fields every request sends besides the offset.
 
         Every page names the ID of the list; if it changes in between, the list is
         read again from the start. An empty list needs no ID.
         """
         for _ in range(PAGED_ATTEMPTS):
-            read = await self._read_pages(endpoint, id_field, list_field, parse)
+            read = await self._read_pages(
+                endpoint, id_field, list_field, parse, request or {}
+            )
             if read is not None:
                 return read
         msg = f"{endpoint}: {id_field} changed while reading, {PAGED_ATTEMPTS} times"
@@ -386,12 +415,13 @@ class GridyardClient:
         id_field: str,
         list_field: str,
         parse: Callable[[dict[str, Any]], T],
+        request: dict[str, Any],
     ) -> tuple[dict[str, Any], tuple[T, ...]] | None:
         """Read all pages; None if the ID of the list changed in between."""
         first_page: dict[str, Any] | None = None
         entries: list[T] = []
         while True:
-            page = await self._json(endpoint, {"offset": len(entries)})
+            page = await self._json(endpoint, {**request, "offset": len(entries)})
             with invalid_response(endpoint):
                 total = page["total"]
                 page_id = page[id_field] if total else None

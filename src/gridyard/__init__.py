@@ -7,6 +7,7 @@ from .exceptions import (
     CannotConnect,
     ConfigConflict,
     ConfigInvalid,
+    CustomProfileChanged,
     DeviceError,
     FirmwareTooOld,
     GridyardError,
@@ -34,6 +35,7 @@ from .models import (
     FirmwareRelease,
     MeterHint,
     Profile,
+    ProfileDefinition,
     ProfileValue,
     ProfileValues,
     Quality,
@@ -44,6 +46,7 @@ from .models import (
     Telegram,
     TelegramCode,
     Value,
+    custom_model_valid,
 )
 from .session import DeviceSession
 
@@ -60,6 +63,7 @@ __all__ = [
     "ConfigConflict",
     "ConfigInvalid",
     "CustomProfile",
+    "CustomProfileChanged",
     "DetectPhase",
     "DetectResult",
     "DetectState",
@@ -75,6 +79,7 @@ __all__ = [
     "LoginPaused",
     "MeterHint",
     "Profile",
+    "ProfileDefinition",
     "ProfileUnknown",
     "ProfileValue",
     "ProfileValues",
@@ -91,6 +96,7 @@ __all__ = [
     "UpdateFellBack",
     "UpdateRejected",
     "Value",
+    "custom_model_valid",
     "fetch_image",
     "fetch_release",
 ]
