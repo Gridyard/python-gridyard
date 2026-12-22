@@ -1,6 +1,6 @@
 # Copied from espressif/network_provisioning 1.3.1, tool/esp_prov/security/srp6a.py (Apache-2.0).
 # Changes: bytes_to_long and long_to_bytes are copied from tool/esp_prov/utils/convenience.py instead of
-# imported from esp_prov's utils package. See NOTICE.
+# imported from esp_prov's utils package; calculate_x keeps leading zero bytes of the inner digest. See NOTICE.
 # SPDX-FileCopyrightText: 2022 Espressif Systems (Shanghai) CO LTD
 # SPDX-License-Identifier: Apache-2.0
 #
@@ -197,7 +197,9 @@ def calculate_x(hash_class: Callable, s: Any, Iu: str, p: str) -> int:
     _Iu = Iu.encode()
     _p = p.encode()
 
-    return H(hash_class, s, H(hash_class, _Iu + b':' + _p))
+    # The device hashes all bytes of the inner digest (esp_srp.c, calculate_x). As an integer the digest would lose its
+    # leading zero bytes, and about one in 256 passwords would never be accepted.
+    return H(hash_class, s, hash_class(_Iu + b':' + _p).digest())
 
 
 def generate_salt_and_verifier(Iu: str, p: str, len_s: int, hash_alg: int = SHA512, ng_type: int = NG_3072) -> Tuple[bytes, bytes]:

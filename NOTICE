@@ -9,6 +9,7 @@ src/gridyard/srp6a.py
   network_provisioning/tool/esp_prov/security/srp6a.py
   Changes: bytes_to_long and long_to_bytes are copied from
   tool/esp_prov/utils/convenience.py instead of imported from esp_prov's utils package.
+  calculate_x hashes the inner digest with its leading zero bytes, as esp_srp.c does.
 
 src/gridyard/security2.py
   Source: as above, network_provisioning/tool/esp_prov/security/security2.py

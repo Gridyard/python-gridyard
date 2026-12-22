@@ -45,10 +45,11 @@ class FakeDevice:
 
     def __init__(self, setup_code: str) -> None:
         """Compute salt and verifier for the setup code, as the device does at start."""
-        self.salt, verifier = srp6a.generate_salt_and_verifier(
-            USERNAME, setup_code, len_s=16
-        )
-        self.verifier = srp6a.bytes_to_long(verifier)
+        # Not from srp6a: it has to agree with the device, not with itself.
+        self.salt = b"\x01" + os.urandom(15)
+        inner = HASH(f"{USERNAME}:{setup_code}".encode()).digest()
+        x = int.from_bytes(HASH(self.salt + inner).digest(), "big")
+        self.verifier = pow(G, x, N)
         self.endpoints: dict[str, Callable[[bytes], bytes]] = {
             "echo": lambda data: data
         }

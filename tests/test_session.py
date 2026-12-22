@@ -1,9 +1,11 @@
 """Test the encrypted session against the fake device."""
 
-from collections.abc import Callable
+import hashlib
+from collections.abc import Awaitable, Callable
 
 import aiohttp
 import pytest
+from aiohttp.test_utils import TestServer
 
 from gridyard import (
     CannotConnect,
@@ -38,6 +40,24 @@ async def test_wrong_setup_code(make_session: Callable[..., DeviceSession]) -> N
 
     with pytest.raises(InvalidAuth):
         await session.connect()
+
+
+async def test_setup_code_with_leading_zero_digest(
+    websession: aiohttp.ClientSession,
+    aiohttp_server: Callable[..., Awaitable[TestServer]],
+) -> None:
+    """Test a setup code whose inner SRP6a digest starts with a zero byte.
+
+    About one in 256 codes has such a digest.
+    """
+    code = "AAAABBBBLDAA"
+    assert hashlib.sha512(f"wifiprov:{code}".encode()).digest()[0] == 0
+    server = await aiohttp_server(FakeDevice(code).app())
+    session = DeviceSession(
+        websession, server.host, code, port=server.port, timeout=TIMEOUT_S
+    )
+
+    assert await session.request("echo", DATA) == DATA
 
 
 async def test_session_taken_over(
