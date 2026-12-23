@@ -42,6 +42,8 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 - A change of the meter profile or the meter key failed with `CannotConnect` or `InvalidAuth` if its answer got lost
   while the device already restarted, although the device had taken it.
+- A request after the HTTP session was closed raised `RuntimeError`. It raises `GridyardError`, and waiting for the
+  device ends at once.
 - `state()` failed as long as the meter sent nothing that the profile reads, for example right after a change of the
   profile. The record then has no values and no age.
 

@@ -2,7 +2,7 @@
 
 import hashlib
 import json
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -22,6 +22,7 @@ from gridyard import (
     SetupCodeRequired,
     local_password_valid,
 )
+from gridyard.client import WAIT_ERRORS
 
 from .conftest import SETUP_CODE, TIMEOUT_S
 from .device import FakeDevice
@@ -382,6 +383,27 @@ async def test_cannot_connect(
         await session.connect()
 
     assert not isinstance(error.value, LoginPaused)
+
+
+async def test_closed_websession(
+    make_session: Callable[..., DeviceSession], websession: aiohttp.ClientSession
+) -> None:
+    """Test a closed HTTP session is an error of its own, not a device to wait for."""
+    session = make_session()
+    await session.connect()
+    await websession.close()
+
+    async def upload() -> AsyncIterator[bytes]:
+        yield DATA
+
+    for request in (
+        session.connect(),
+        session.request("echo", DATA),
+        session.post_plain("update", upload(), {}, TIMEOUT_S),
+    ):
+        with pytest.raises(GridyardError, match="HTTP session is closed") as error:
+            await request
+        assert not isinstance(error.value, WAIT_ERRORS)
 
 
 async def test_cookie_jar_rejected() -> None:

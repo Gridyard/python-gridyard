@@ -1748,6 +1748,24 @@ async def test_wait_for_detect_login_interrupted(
 
 
 @pytest.mark.usefixtures("fast_detect")
+async def test_wait_for_detect_closed_websession(
+    gridyard_client: GridyardClient,
+    device: FakeDevice,
+    device_state: dict[str, Any],
+    websession: aiohttp.ClientSession,
+) -> None:
+    """Test the wait ends once the HTTP session is closed, not after its time limit."""
+    serve_detect_steps(device, device_state, [RUNNING])
+    connector = websession.connector
+
+    # Home Assistant detaches its sessions like this when it stops.
+    with pytest.raises(GridyardError, match="HTTP session is closed"):
+        await gridyard_client.wait_for_detect(lambda _status: websession.detach())
+
+    await connector.close()
+
+
+@pytest.mark.usefixtures("fast_detect")
 async def test_wait_for_detect_found_after_restart(
     gridyard_client: GridyardClient,
     device: FakeDevice,
