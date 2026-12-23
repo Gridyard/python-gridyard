@@ -132,7 +132,7 @@ class FakeDevice:
         return json.dumps(response).encode()
 
     async def _handle_update(self, request: web.Request) -> web.Response:
-        """POST /update outside protocomm: token, size and SHA-256 as in FW-10."""
+        """POST /update outside protocomm: token, size and SHA-256 of the image."""
         self.update_headers = dict(request.headers)
         image = await request.read()
         offer, self.update_offer = self.update_offer, None
