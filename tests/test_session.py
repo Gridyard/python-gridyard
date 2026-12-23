@@ -347,6 +347,29 @@ async def test_lost_response_does_not_repeat_change(
     assert await session.request("echo", b"check") == b"check"
 
 
+async def test_lost_response_to_change_while_restarting(
+    device: FakeDevice, make_session: Callable[..., DeviceSession]
+) -> None:
+    """Test a lost response raises SessionLost also if the device takes no login.
+
+    It restarts because of the change. The caller has to know that the request may have
+    arrived, not that a login fails.
+    """
+    session = make_session()
+    await session.connect()
+    device.lost_responses = 1
+    device.login_paused = True
+
+    with pytest.raises(SessionLost):
+        await session.request("echo", DATA, idempotent=False)
+    with pytest.raises(LoginPaused):
+        await session.request("echo", b"check")
+
+    device.login_paused = False
+    assert await session.request("echo", b"check") == b"check"
+    assert device.applied == [("echo", DATA), ("echo", b"check")]
+
+
 async def test_cannot_connect(
     websession: aiohttp.ClientSession, unused_tcp_port: int
 ) -> None:

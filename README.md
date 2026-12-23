@@ -54,9 +54,10 @@ asyncio.run(main(input("Setup code: ")))
 The client sets up the encrypted session (Security 2) on the first request and again
 after a failed one. It sends the session cookie itself, so the `ClientSession` must use
 `aiohttp.DummyCookieJar`. Errors derive from `GridyardError`: `CannotConnect`,
-`InvalidAuth`, `SessionLost`, `FirmwareTooOld` for a request the firmware of the device
-predates, and `DeviceError` with one subclass per error code of the device, such as
-`ApiUnsupported` or `ConfigConflict`.
+`InvalidAuth`, `SessionLost` for a request that may have arrived although its answer
+got lost, `FirmwareTooOld` for a request the firmware of the device predates, and
+`DeviceError` with one subclass per error code of the device, such as `ApiUnsupported`
+or `ConfigConflict`.
 
 The login has two steps, and each fails for its own reason:
 

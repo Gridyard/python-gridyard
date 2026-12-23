@@ -158,7 +158,8 @@ class DeviceSession:
         After a failed request the session is set up again, and an idempotent
         request is sent once more. Any other request is not repeated, because the
         device may have applied it before the response got lost; SessionLost tells
-        the caller to check the device state instead.
+        the caller to check the device state instead. The next request then sets up
+        the session: right now the device may restart because of this one.
         """
         async with self._lock:
             if self._security is None:
@@ -166,13 +167,14 @@ class DeviceSession:
             try:
                 return await self._exchange(endpoint, data)
             except _TransportError as err:
-                first_error = err
+                if not idempotent:
+                    self._security = None
+                    msg = (
+                        f"{endpoint}: session lost, "
+                        "the device may have applied the request"
+                    )
+                    raise SessionLost(msg) from err
             await self._connect()
-            if not idempotent:
-                msg = (
-                    f"{endpoint}: session lost, the device may have applied the request"
-                )
-                raise SessionLost(msg) from first_error
             try:
                 return await self._exchange(endpoint, data)
             except _TransportError as err:

@@ -1,5 +1,6 @@
 """Test reading the codes of the telegram and storing a custom profile."""
 
+import asyncio
 import json
 from collections.abc import Callable
 from dataclasses import replace
@@ -362,6 +363,39 @@ async def test_set_custom_profile_lost_answer(
 
     assert stored.id == CUSTOM
     assert len(store.definitions) == 1
+
+
+@pytest.mark.parametrize("trouble", ["login_paused", "interrupted_logins"])
+async def test_set_custom_profile_lost_answer_while_restarting(
+    gridyard_client: GridyardClient,
+    device: FakeDevice,
+    store: ProfileStore,
+    trouble: str,
+) -> None:
+    """Test the wait goes on if the answer is lost and the device takes no login yet."""
+    await gridyard_client.custom_profile()
+    handle = store.handle
+
+    def lose(data: bytes) -> bytes:
+        if "definition" in json.loads(data):
+            device.lost_responses = 1
+            setattr(device, trouble, 2)
+            asyncio.get_running_loop().call_later(0.1, setattr, device, trouble, 0)
+        return handle(data)
+
+    device.endpoints["custom-profile"] = lose
+
+    stored = await gridyard_client.set_custom_profile(
+        load_fixture("custom-profile.request")["definition"]
+    )
+
+    assert stored.id == CUSTOM
+    assert len(store.definitions) == 1
+
+    await gridyard_client.delete_custom_profile(CUSTOM)
+
+    assert len(store.definitions) == 2
+    assert store.stored is None
 
 
 async def test_set_custom_profile_other_profile(

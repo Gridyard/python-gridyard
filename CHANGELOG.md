@@ -39,6 +39,8 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- A change of the meter profile or the meter key failed with `CannotConnect` or `InvalidAuth` if its answer got lost
+  while the device already restarted, although the device had taken it.
 - `state()` failed as long as the meter sent nothing that the profile reads, for example right after a change of the
   profile. The record then has no values and no age.
 
