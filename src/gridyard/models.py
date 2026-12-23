@@ -375,6 +375,8 @@ class ProfileValue:
     """Value a meter profile reads; tariff and phase as in Value.
 
     required: part of every complete record; without it the quality is PARTIAL.
+    added: the profile lacks it, but the last telegram had it and the OBIS standard
+    says what it means. Such a value is never required.
     The device finds the value in the telegram by its OBIS code, or by its position
     if the meter sends no codes; both are None for M-Bus and Kamstrup.
     """
@@ -385,6 +387,7 @@ class ProfileValue:
     required: bool
     obis: str | None = None
     position: int | None = None
+    added: bool = False
 
     @classmethod
     def from_json(cls, data: dict[str, Any]) -> ProfileValue:
@@ -396,10 +399,11 @@ class ProfileValue:
             required=data.get("required", False),
             obis=data.get("obis"),
             position=data.get("position"),
+            added=data.get("added", False),
         )
 
     def to_json(self) -> dict[str, Any]:
-        """Return the value for the definition of a custom profile."""
+        """Return the value for the definition of a custom profile, without added."""
         fields = {
             "quantity": self.quantity,
             "tariff": self.tariff or None,
@@ -417,6 +421,10 @@ class ProfileValues:
 
     profile_id is None on a device without profile, which reads no values. A meter
     may send fewer values, for example no power until it is unlocked with its PIN.
+
+    It may also send more: the device adds those the OBIS standard defines, marked as
+    added. They come from the last telegram, so the list can change, and a Record can
+    have a value that is not in it yet.
     """
 
     profile_id: str | None
@@ -438,7 +446,7 @@ class ProfileValues:
 
     @property
     def reads_power(self) -> bool:
-        """Return if the profile reads any active power, also only for one phase.
+        """Return if the device reads any active power, also only for one phase.
 
         The counterpart of Record.sends_power: if this is true and that is false, the
         meter is probably locked by its PIN. The device decides the same way (reduced).

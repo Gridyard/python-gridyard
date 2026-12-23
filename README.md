@@ -88,11 +88,17 @@ stays 0 W while the household feeds in.
 `profile_values()` tells which sensors to expect: `ProfileValues` lists `quantity`, `tariff`, `phase` and `required`
 of each value the active profile reads, and `profile_id`, `None` without a profile. A meter may send fewer values.
 Many send no power until they are unlocked with their PIN; then `ProfileValues.reads_power` is true and
-`Record.sends_power` false:
+`Record.sends_power` false.
+
+A meter may also send more. Newer firmware adds the values that the OBIS standard defines and the profile lacks, such
+as voltage and frequency. `Record` has them like any other; in `ProfileValues` they come last, with `added` true and
+never `required`. They follow the last telegram, so the list can grow, for example after the PIN, and lacks them
+right after a restart of the device. Expect a sensor for each value of `Record` as well.
+
 
 | Property | True if |
 | --- | --- |
-| `ProfileValues.reads_power` | the profile reads any `power`, `power_import` or `power_export`, also of one phase or tariff |
+| `ProfileValues.reads_power` | the device reads any `power`, `power_import` or `power_export`, also of one phase or tariff |
 | `ProfileValues.total_power` | `Record.power` has a value once the meter sends all values; `power_import` alone is not enough |
 | `Record.sends_power` | the record has any `power`, `power_import` or `power_export`, also of one phase or tariff |
 

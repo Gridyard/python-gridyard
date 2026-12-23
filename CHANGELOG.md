@@ -19,6 +19,8 @@ and versions follow [Semantic Versioning](https://semver.org/).
 - `compare_power_sign()` finds the direction bit of a meter that sends its power without a sign.
 - `ProfileDefinition.proposal()` returns a custom profile as JSON for the catalog of the firmware, without readings,
   status words, meter number or meter key.
+- `ProfileValue.added`: a value the profile lacks and the device adds, because the last telegram had it and the OBIS
+  standard says what it means.
 - `State.meter_hint_reason` and `DetectState.meter_hint_reason`: why the device suspects a new meter, or that the
   reading of the same meter jumped.
 - `State.check`: the self-check of the device, whether power, meter readings and phases fit together.
@@ -31,6 +33,7 @@ and versions follow [Semantic Versioning](https://semver.org/).
 - A timeout in the second step of the login raises `CannotConnect`, no longer `InvalidAuth`.
 - `LocalPasswordRequired` and `SetupCodeRequired`, both an `InvalidAuth`, report the missing one without a login
   attempt.
+- A list whose length changes between two pages is read again from the start.
 - Waiting for a restart, a detection or an update goes on after an interrupted login.
 - `Record.age_ms` can be `None`: the device sends no age in a record without values.
 

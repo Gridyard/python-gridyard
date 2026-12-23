@@ -533,6 +533,60 @@ async def test_profile_values_restart_when_profile_changes(
     assert offsets(device, "profile-values") == [0, 2, 0, 2]
 
 
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        pytest.param(3, 4, id="grows"),
+        pytest.param(5, 3, id="shrinks"),
+        pytest.param(5, 1, id="ends before the next page"),
+        pytest.param(3, 0, id="empty"),
+    ],
+)
+async def test_profile_values_restart_when_length_changes(
+    gridyard_client: GridyardClient, device: FakeDevice, before: int, after: int
+) -> None:
+    """Test the list is read again when a telegram has more or fewer added values.
+
+    The profile stays the same, for example when the meter is unlocked with its PIN.
+    """
+    values = [{"quantity": "energy_import", "tariff": t} for t in range(before)]
+    serve_profile_values(device, values, page_size=2)
+    profile_values = device.endpoints["profile-values"]
+
+    def change_after_first_page(data: bytes) -> bytes:
+        response = profile_values(data)
+        values[:] = [{"quantity": "voltage", "phase": p} for p in range(after)]
+        device.endpoints["profile-values"] = profile_values
+        return response
+
+    device.endpoints["profile-values"] = change_after_first_page
+
+    read = await gridyard_client.profile_values()
+
+    assert [value.quantity for value in read.values] == ["voltage"] * after
+    assert offsets(device, "profile-values")[:3] == [0, 2, 0]
+
+
+async def test_profile_values_added(
+    gridyard_client: GridyardClient, device: FakeDevice
+) -> None:
+    """Test the values the device adds from the telegram are marked, others not."""
+    values = [
+        {"quantity": "energy_import", "required": True, "obis": "1-0:1.8.0"},
+        {"quantity": "power", "obis": "1-0:16.7.0"},
+        {"quantity": "voltage", "phase": 1, "obis": "1-0:32.7.0", "added": True},
+        {"quantity": "frequency", "obis": "1-0:14.7.0", "added": True},
+    ]
+    serve_profile_values(device, values, page_size=3)
+
+    read = await gridyard_client.profile_values()
+
+    assert [value.added for value in read.values] == [False, False, True, True]
+    assert read.values[2] == ProfileValue(
+        "voltage", 0, 1, required=False, obis="1-0:32.7.0", added=True
+    )
+
+
 async def test_profile_values_keep_changing(
     gridyard_client: GridyardClient, device: FakeDevice
 ) -> None:
@@ -547,7 +601,7 @@ async def test_profile_values_keep_changing(
 
     device.endpoints["profile-values"] = change_after_every_page
 
-    with pytest.raises(GridyardError, match="profile changed while reading, 3 times"):
+    with pytest.raises(GridyardError, match="list changed while reading, 3 times"):
         await gridyard_client.profile_values()
 
 

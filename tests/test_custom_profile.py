@@ -618,6 +618,22 @@ def test_edit_required() -> None:
     assert "1-0:2.8.8" not in required
 
 
+def test_edit_added_value() -> None:
+    """Test a value the device added goes into a definition without its mark.
+
+    The device rejects a definition with it.
+    """
+    voltage = ProfileValue(
+        "voltage", 0, 1, required=False, obis="1-0:32.7.0", added=True
+    )
+    profile = stored_profile(READING)
+
+    assert profile.edit("Neu", [*profile.values, voltage])["values"] == [
+        {"quantity": "energy_import", "required": True, "obis": "1-0:1.8.0"},
+        {"quantity": "voltage", "phase": 1, "obis": "1-0:32.7.0"},
+    ]
+
+
 @pytest.mark.parametrize(
     "case",
     [

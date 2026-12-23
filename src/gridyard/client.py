@@ -125,6 +125,7 @@ class GridyardClient:
     async def profile_values(self) -> ProfileValues:
         """Read which values the active meter profile reads, page by page.
 
+        Newer firmware also lists the values it adds from the last telegram.
         Values with a quantity this library does not know are left out, as in
         Record. Firmware that predates the list raises FirmwareTooOld; the values
         then only show in the records of the meter.
@@ -416,8 +417,8 @@ class GridyardClient:
 
         request has the fields every request sends besides the offset.
 
-        Every page names the ID of the list; if it changes in between, the list is
-        read again from the start. An empty list needs no ID.
+        Every page names the ID and the length of the list; if one changes in between,
+        the list is read again from the start. An empty list needs no ID.
         """
         for _ in range(PAGED_ATTEMPTS):
             read = await self._read_pages(
@@ -425,7 +426,7 @@ class GridyardClient:
             )
             if read is not None:
                 return read
-        msg = f"{endpoint}: {id_field} changed while reading, {PAGED_ATTEMPTS} times"
+        msg = f"{endpoint}: list changed while reading, {PAGED_ATTEMPTS} times"
         raise GridyardError(msg)
 
     async def _read_pages[T](
@@ -436,7 +437,7 @@ class GridyardClient:
         parse: Callable[[dict[str, Any]], T],
         request: dict[str, Any],
     ) -> tuple[dict[str, Any], tuple[T, ...]] | None:
-        """Read all pages; None if the ID of the list changed in between."""
+        """Read all pages; None if the ID or length of the list changed in between."""
         first_page: dict[str, Any] | None = None
         entries: list[T] = []
         while True:
@@ -447,7 +448,7 @@ class GridyardClient:
                 page_entries = [parse(entry) for entry in page[list_field]]
             if first_page is None:
                 first_page = page
-            elif page_id != first_page[id_field]:
+            elif (page_id, total) != (first_page[id_field], first_page["total"]):
                 return None
             entries.extend(page_entries)
             if len(entries) >= total:
