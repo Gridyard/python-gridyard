@@ -287,8 +287,8 @@ and publishes to TestPyPI (a version already there is skipped); a tag `v*` also 
    git push origin v<version>
    ```
    Success: the *Release* run of the tag passes `dist`, `publish-testpypi` and `publish-pypi`;
-   `https://pypi.org/p/gridyard` lists the version. The workflow does not compare tag and `version`; PyPI gets the
-   `version` from `pyproject.toml`.
+   `https://pypi.org/p/gridyard` lists the version. If the tag is not `v` and the `version` from `pyproject.toml`,
+   `dist` fails and nothing is published: delete the tag and set it on the right commit.
 3. Pin the new version in the integration (`manifest.json` and `requirements_test.txt`, see its
    [release steps](https://github.com/Gridyard/home-assistant#release)).
 
