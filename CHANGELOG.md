@@ -5,6 +5,8 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-23
+
 ### Added
 
 - Local password: `GridyardClient(…, setup_code, local_password=…)` sends the one the device asks for, and either can
@@ -59,6 +61,7 @@ and versions follow [Semantic Versioning](https://semver.org/).
 First version: encrypted session (Security 2) over the local API, device information, state and readings, meter
 profiles and detection, settings, and firmware updates.
 
-[Unreleased]: https://github.com/Gridyard/python-gridyard/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/Gridyard/python-gridyard/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/Gridyard/python-gridyard/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/Gridyard/python-gridyard/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/Gridyard/python-gridyard/tree/v0.2.0
