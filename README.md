@@ -3,7 +3,8 @@
 Async Python client for the local API of gridyard devices. Home Assistant uses it in the
 [gridyard integration](https://github.com/Gridyard/home-assistant).
 
-**Status:** in development, not ready for use.
+**Status:** ready for use. Before version 1.0 the interface can still change with a minor version; the
+[changelog](CHANGELOG.md) says how. Pin the version.
 
 ## Usage
 
@@ -95,7 +96,6 @@ A meter may also send more. Newer firmware adds the values that the OBIS standar
 as voltage and frequency. `Record` has them like any other; in `ProfileValues` they come last, with `added` true and
 never `required`. They follow the last telegram, so the list can grow, for example after the PIN, and lacks them
 right after a restart of the device. Expect a sensor for each value of `Record` as well.
-
 
 | Property | True if |
 | --- | --- |
