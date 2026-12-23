@@ -16,3 +16,7 @@ Examples from the gridyard local API contract, version `api` 1 (planning reposit
 | `custom-profile.error.response.json` | `custom-profile`, a rejected definition |
 | `state.response.json` | `state` |
 | `error.response.json` | error format of the JSON endpoints |
+
+`obis-values.json` lists what an OBIS code of an electricity meter means, by code and unit. The sources of the firmware
+hold the same file, and the gridyard app tests with it as well, so that app and library suggest the same values for a
+meter. Change it there first and copy it here unchanged.

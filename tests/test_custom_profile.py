@@ -219,62 +219,16 @@ async def test_supports_custom_profiles(
     assert not await gridyard_client.supports_custom_profiles()
 
 
-# Code, unit, and what it means as (quantity, tariff, phase). The first block occurs in
-# the profile catalog with this meaning.
-SUGGESTIONS = [
-    ("1-0:1.8.0", "Wh", ("energy_import", 0, 0)),
-    ("1-0:1.8.1", "Wh", ("energy_import", 1, 0)),
-    ("1-1:2.8.2", "Wh", ("energy_export", 2, 0)),
-    ("2.8.0", "Wh", ("energy_export", 0, 0)),
-    ("1-0:3.8.1", "varh", ("reactive_energy_import", 1, 0)),
-    ("1-0:1.7.0", "W", ("power_import", 0, 0)),
-    ("1-0:1.7.255", "W", ("power_import", 0, 0)),
-    ("1-0:2.7.0", "W", ("power_export", 0, 0)),
-    ("1-0:16.7.0", "W", ("power", 0, 0)),
-    ("1-0:36.7.0", "W", ("power", 0, 1)),
-    ("1-0:56.7.0", "W", ("power", 0, 2)),
-    ("1-0:76.7.0", "W", ("power", 0, 3)),
-    ("1-0:21.7.0", "W", ("power_import", 0, 1)),
-    ("61.7.255", "W", ("power_import", 0, 3)),
-    ("1-0:32.7.0", "V", ("voltage", 0, 1)),
-    ("1-0:71.7.0", "A", ("current", 0, 3)),
-    ("1-0:14.7.0", "Hz", ("frequency", 0, 0)),
-    ("1-0:81.7.4", "°", ("phase_angle", 0, 1)),
-    ("1-0:81.7.15", "°", ("phase_angle", 0, 2)),
-    ("1-0:81.7.26", "°", ("phase_angle", 0, 3)),
-    ("1.8.1*0", "Wh", ("energy_import", 1, 0)),
-    # By the standard, not in the catalog.
-    ("1-0:22.7.0", "W", ("power_export", 0, 1)),
-    ("1-0:9.7.0", "VA", ("apparent_power", 0, 0)),
-    ("1-0:33.7.0", None, ("power_factor", 0, 1)),
-    # Unclear: other unit, past billing period, other medium or quantity, tariff of
-    # an instantaneous value, angle between voltages, no line, no code.
-    ("1-0:1.8.0", "varh", None),
-    ("1-0:1.8.0", None, None),
-    ("1-0:1.8.0*1", "Wh", None),
-    ("7-0:1.8.0", "Wh", None),
-    ("1-0:1.6.0", "W", None),
-    ("1-0:1.8.10", "Wh", None),
-    ("1-0:16.7.1", "W", None),
-    ("1-0:81.7.1", "°", None),
-    ("1-0:91.7.0", "A", None),
-    ("1-0:0.8.0", "Wh", None),
-    ("C.7.0", None, None),
-    (None, None, None),
-]
-
-
-@pytest.mark.parametrize(("obis", "unit", "meaning"), SUGGESTIONS)
-def test_suggestion(
-    obis: str | None, unit: str | None, meaning: tuple[str, int, int] | None
-) -> None:
+@pytest.mark.parametrize("code", load_fixture("obis-values")["codes"])
+def test_suggestion(code: dict[str, Any]) -> None:
     """Test what a code means, and that unclear ones are not guessed."""
-    value = TelegramCode(obis, None, unit, Decimal(1)).suggestion
+    value = TelegramCode(code["obis"], None, code["unit"], Decimal(1)).suggestion
 
-    if meaning is None:
+    if code["quantity"] is None:
         assert value is None
     else:
-        assert value == ProfileValue(*meaning, required=False, obis=obis)
+        meaning = (code["quantity"], code["tariff"], code["phase"])
+        assert value == ProfileValue(*meaning, required=False, obis=code["obis"])
 
 
 def telegram(*obis: str, **changes: Any) -> Telegram:
