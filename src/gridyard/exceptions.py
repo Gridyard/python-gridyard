@@ -45,6 +45,13 @@ class SetupCodeRequired(InvalidAuth):
     """
 
 
+class ReleaseNotFound(CannotConnect):
+    """There is no file at the address of a firmware release (HTTP 404).
+
+    Usually there is no release for the variant yet; trying again soon does not help.
+    """
+
+
 class SessionLost(GridyardError):
     """The session broke during a request and the request was not completed."""
 

@@ -220,13 +220,13 @@ device found one), `SWAPPED` or `UNKNOWN`. A stored `MISMATCH` is `OPEN` for a w
 after a restart of the device. `check` is `None` while the device reads no meter and
 from firmware that predates it.
 
-Firmware releases come from the latest release in [Gridyard/firmware](https://github.com/Gridyard/firmware), with
-one manifest per variant, such as `smartmeter-8mb.json`. `fetch_release(websession, variant)` reads
-`releases/latest/download/<variant>.json` (`MANIFEST_URL`; another address takes `{variant}` the same way). A
-variant that is not a plain file name raises `GridyardError` without a request; a release without a manifest for the
-variant raises `CannotConnect` (404). `fetch_image()` downloads the image and checks size and SHA-256 before it goes
-to a device. A release fits a device only if its `variant` equals the one the device reports in `DeviceInfo` and
-`State`; a device that reports no variant gets no release, so do not call `fetch_release()` for it.
+Firmware releases come from the latest release in [Gridyard/firmware](https://github.com/Gridyard/firmware), with one
+manifest per variant, such as `smartmeter-8mb.json`. `fetch_release(websession, variant)` reads
+`releases/latest/download/<variant>.json` (`MANIFEST_URL`; another address takes `{variant}` the same way). A variant
+that is not a plain file name raises `GridyardError` without a request. Without a release, or one without a manifest for
+the variant (404), it raises `ReleaseNotFound`, a `CannotConnect`. `fetch_image()` downloads the image and checks size
+and SHA-256 before it goes to a device. A release fits a device only if its `variant` equals the one the device reports
+in `DeviceInfo` and `State`; a device that reports no variant gets no release, so do not call `fetch_release()` for it.
 
 To check a device from the command line, put the setup code, or the local password if it has one, in a file and run:
 

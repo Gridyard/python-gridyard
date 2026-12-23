@@ -25,6 +25,7 @@ and versions follow [Semantic Versioning](https://semver.org/).
   reading of the same meter jumped.
 - `State.check`: the self-check of the device, whether power, meter readings and phases fit together.
 - `DeviceError.field` names the field that the device rejected.
+- `ReleaseNotFound`, a `CannotConnect`: there is no firmware release for the variant yet.
 
 ### Changed
 

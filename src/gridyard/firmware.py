@@ -3,10 +3,16 @@
 import hashlib
 import json
 import re
+from http import HTTPStatus
 
 import aiohttp
 
-from .exceptions import CannotConnect, GridyardError, invalid_response
+from .exceptions import (
+    CannotConnect,
+    GridyardError,
+    ReleaseNotFound,
+    invalid_response,
+)
 from .models import FirmwareRelease
 
 # Manifest of the latest release for one variant, such as smartmeter-8mb.json.
@@ -25,8 +31,8 @@ async def fetch_release(
     """Read the manifest of the latest release for variant.
 
     url holds {variant} where the variant goes. A variant that is not a plain
-    file name raises GridyardError without a request; a release without a
-    manifest for the variant (404) raises CannotConnect.
+    file name raises GridyardError without a request. Without a release, or one
+    without a manifest for the variant (404), it raises ReleaseNotFound.
     """
     if not _VARIANT.fullmatch(variant):
         msg = f"manifest: variant {variant!r} is not a file name"
@@ -63,4 +69,9 @@ async def _download(
             return await response.read()
     except (aiohttp.ClientError, TimeoutError) as err:
         msg = f"{url}: {type(err).__name__}: {err}"
+        if (
+            isinstance(err, aiohttp.ClientResponseError)
+            and err.status == HTTPStatus.NOT_FOUND
+        ):
+            raise ReleaseNotFound(msg) from err
         raise CannotConnect(msg) from err

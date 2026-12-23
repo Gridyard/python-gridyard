@@ -16,6 +16,7 @@ from gridyard import (
     CannotConnect,
     FirmwareRelease,
     GridyardError,
+    ReleaseNotFound,
     fetch_image,
     fetch_release,
 )
@@ -88,12 +89,34 @@ async def test_fetch_release(release_server: TestServer, variant: str) -> None:
 
 
 async def test_fetch_release_not_found(release_server: TestServer) -> None:
-    """Test a release without a manifest for the variant."""
+    """Test a release without a manifest for the variant, a CannotConnect."""
     async with aiohttp.ClientSession() as websession:
-        with pytest.raises(CannotConnect, match="404"):
+        with pytest.raises(ReleaseNotFound, match="404") as raised:
             await fetch_release(
                 websession, "smartmeter-16mb", manifest_url(release_server)
             )
+
+    assert isinstance(raised.value, CannotConnect)
+
+
+@pytest.mark.parametrize("status", [403, 429, 500, 503])
+async def test_fetch_release_server_error(
+    aiohttp_server: Callable[..., Awaitable[TestServer]], status: int
+) -> None:
+    """Test other errors of the server do not look like a missing release."""
+
+    async def fail(_request: web.Request) -> web.Response:
+        return web.Response(status=status)
+
+    app = web.Application()
+    app.router.add_get("/{name}", fail)
+    server = await aiohttp_server(app)
+
+    async with aiohttp.ClientSession() as websession:
+        with pytest.raises(CannotConnect, match=str(status)) as raised:
+            await fetch_release(websession, "smartmeter-8mb", manifest_url(server))
+
+    assert not isinstance(raised.value, ReleaseNotFound)
 
 
 @pytest.mark.parametrize("variant", ["", "../image.bin", "a/b", ".json", "a?b"])
