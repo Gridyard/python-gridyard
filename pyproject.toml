@@ -30,6 +30,7 @@ gridyard-check = "gridyard.check:main"
 [project.urls]
 Source = "https://github.com/Gridyard/python-gridyard"
 Issues = "https://github.com/Gridyard/python-gridyard/issues"
+Changelog = "https://github.com/Gridyard/python-gridyard/blob/main/CHANGELOG.md"
 
 [dependency-groups]
 dev = [

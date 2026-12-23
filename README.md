@@ -266,7 +266,9 @@ the repository.
 [release.yml](.github/workflows/release.yml) publishes with PyPI Trusted Publishing, without tokens: every push builds
 and publishes to TestPyPI (a version already there is skipped); a tag `v*` also publishes to PyPI after TestPyPI.
 
-1. Raise `version` in `pyproject.toml` on a `stage/<task>` branch, open a pull request to `main`, merge after CI.
+1. Raise `version` in `pyproject.toml` on a `stage/<task>` branch. In `CHANGELOG.md`, rename `## [Unreleased]` to
+   `## [<version>] - <yyyy-mm-dd>`, add a new empty `## [Unreleased]` above it and update the links at the end. Open a
+   pull request to `main`, merge after CI.
    The first push of a new version already publishes it to TestPyPI; later pushes with the same version are skipped
    there.
 2. Tag the merged commit and push the tag:
