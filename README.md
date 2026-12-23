@@ -3,7 +3,8 @@
 Async Python client for the local API of gridyard devices. Home Assistant uses it in the
 [gridyard integration](https://github.com/Gridyard/home-assistant).
 
-**Status:** in development, not ready for use.
+**Status:** ready for use. Before version 1.0 the interface can still change with a minor version; the
+[changelog](CHANGELOG.md) says how. Pin the version.
 
 ## Usage
 
@@ -48,15 +49,16 @@ asyncio.run(main(input("Setup code: ")))
 | `set_meter_key(key)` | `meter-key` | returns once the device restarted |
 | `detect()` | `detect` | starts a meter detection on the device, at most 3 min |
 | `wait_for_detect(on_progress)` | `state` | `DetectStatus` with the result; after `FOUND` once the device restarted with the profile |
-| `detect_state()` | `detect-state` | `DetectState`: `detect` and `meter_hint` without the rest of `state` |
+| `detect_state()` | `detect-state` | `DetectState`: `detect`, `meter_hint` and `meter_hint_reason` without the rest of `state` |
 | `update(version, image, on_progress)` | `update-begin`, `POST /update` | uploads the image; returns once the device confirmed the version after its trial boot, `UpdateFellBack` after a fallback; up to 11 min |
 
 The client sets up the encrypted session (Security 2) on the first request and again
 after a failed one. It sends the session cookie itself, so the `ClientSession` must use
 `aiohttp.DummyCookieJar`. Errors derive from `GridyardError`: `CannotConnect`,
-`InvalidAuth`, `SessionLost`, `FirmwareTooOld` for a request the firmware of the device
-predates, and `DeviceError` with one subclass per error code of the device, such as
-`ApiUnsupported` or `ConfigConflict`.
+`InvalidAuth`, `SessionLost` for a request that may have arrived although its answer
+got lost, `FirmwareTooOld` for a request the firmware of the device predates, and
+`DeviceError` with one subclass per error code of the device, such as `ApiUnsupported`
+or `ConfigConflict`.
 
 The login has two steps, and each fails for its own reason:
 
@@ -88,11 +90,16 @@ stays 0 W while the household feeds in.
 `profile_values()` tells which sensors to expect: `ProfileValues` lists `quantity`, `tariff`, `phase` and `required`
 of each value the active profile reads, and `profile_id`, `None` without a profile. A meter may send fewer values.
 Many send no power until they are unlocked with their PIN; then `ProfileValues.reads_power` is true and
-`Record.sends_power` false:
+`Record.sends_power` false.
+
+A meter may also send more. Newer firmware adds the values that the OBIS standard defines and the profile lacks, such
+as voltage and frequency. `Record` has them like any other; in `ProfileValues` they come last, with `added` true and
+never `required`. They follow the last telegram, so the list can grow, for example after the PIN, and lacks them
+right after a restart of the device. Expect a sensor for each value of `Record` as well.
 
 | Property | True if |
 | --- | --- |
-| `ProfileValues.reads_power` | the profile reads any `power`, `power_import` or `power_export`, also of one phase or tariff |
+| `ProfileValues.reads_power` | the device reads any `power`, `power_import` or `power_export`, also of one phase or tariff |
 | `ProfileValues.total_power` | `Record.power` has a value once the meter sends all values; `power_import` alone is not enough |
 | `Record.sends_power` | the record has any `power`, `power_import` or `power_export`, also of one phase or tariff |
 
@@ -145,7 +152,9 @@ With `replaces` a profile that someone else stored in the meantime stays: `Custo
 sent. If `ProfileDefinition.reads_direction` is true, the meter sends its power without a sign and the direction as a
 bit; an edit without the total power drops that bit.
 
-`Telegram.find(value)` returns the code a value of a profile reads, `None` if the meter does not send it.
+`Telegram.find(value)` returns the code a value of a profile reads, `None` if the meter does not send it or the device
+cannot read it. If several codes match, it chooses as the device does: for SML the present value before those of past
+billing periods (`*F`), else the first one.
 
 #### Direction of the power
 
@@ -167,8 +176,8 @@ if sign.direction is not None:
 
 - `sign.signed`: the meter sends the minus itself, there is nothing to set.
 - `sign.direction` is `None` without a clear bit. It has to be the only one that is set while feeding in and not while
-  drawing. Meters by the FNN specification for basic meters (lowest byte of the status word `04`) also have bits per
-  phase; there only bit 11 counts, the total.
+  drawing, and one that the device reads as the direction. That depends on the version of the status word: if its lowest
+  byte is `04`, only bit 11 counts, the total next to bits per phase; otherwise only bits 0 to 7 do.
 - `Telegram.from_detection`: the telegram of a detection stays the same until the next one. Store the profile first,
   then compare: from then on each telegram is new.
 
@@ -195,16 +204,29 @@ without one and from firmware that predates it.
 
 `State` carries the latest detection as `detect` (`None` before the first one since the
 start) and `meter_hint`, which is `REPLACED_SUSPECTED` when the device suspects a new
-meter. Values this library does not know become `DetectPhase.UNKNOWN`,
-`DetectResult.OTHER` and `MeterHint.UNKNOWN`.
+meter. `meter_hint_reason` says what it noticed: `NUMBER` (another meter number),
+`READING` (the meter reading jumped) or `SILENT` (no valid values for 30 min although a
+signal arrives); `None` without a reason and from firmware that predates it. `READING`
+while `meter_hint` is `None` means that the meter number is still the same: the reading
+is worth a look, but the meter is not new. Values this library does not know become
+`DetectPhase.UNKNOWN`, `DetectResult.OTHER`, `MeterHint.UNKNOWN` and
+`MeterHintReason.UNKNOWN`.
 
-Firmware releases come from the latest release in [Gridyard/firmware](https://github.com/Gridyard/firmware), with
-one manifest per variant, such as `smartmeter-8mb.json`. `fetch_release(websession, variant)` reads
-`releases/latest/download/<variant>.json` (`MANIFEST_URL`; another address takes `{variant}` the same way). A
-variant that is not a plain file name raises `GridyardError` without a request; a release without a manifest for the
-variant raises `CannotConnect` (404). `fetch_image()` downloads the image and checks size and SHA-256 before it goes
-to a device. A release fits a device only if its `variant` equals the one the device reports in `DeviceInfo` and
-`State`; a device that reports no variant gets no release, so do not call `fetch_release()` for it.
+`State.check` is the self-check of the device: whether power, meter readings and phases
+fit together. `result` is `OPEN`, `OK`, `MISMATCH` or `NOT_CHECKABLE`, `tests` has the
+result of each test. For `MISMATCH`, `cause` is `SCALE` (`factor` 10: the power is ten
+times too high for the reading), `SIGN` (`direction_bit` is the suggested bit, if the
+device found one), `SWAPPED` or `UNKNOWN`. A stored `MISMATCH` is `OPEN` for a while
+after a restart of the device. `check` is `None` while the device reads no meter and
+from firmware that predates it.
+
+Firmware releases come from the latest release in [Gridyard/firmware](https://github.com/Gridyard/firmware), with one
+manifest per variant, such as `smartmeter-8mb.json`. `fetch_release(websession, variant)` reads
+`releases/latest/download/<variant>.json` (`MANIFEST_URL`; another address takes `{variant}` the same way). A variant
+that is not a plain file name raises `GridyardError` without a request. Without a release, or one without a manifest for
+the variant (404), it raises `ReleaseNotFound`, a `CannotConnect`. `fetch_image()` downloads the image and checks size
+and SHA-256 before it goes to a device. A release fits a device only if its `variant` equals the one the device reports
+in `DeviceInfo` and `State`; a device that reports no variant gets no release, so do not call `fetch_release()` for it.
 
 To check a device from the command line, put the setup code, or the local password if it has one, in a file and run:
 
@@ -253,7 +275,9 @@ the repository.
 [release.yml](.github/workflows/release.yml) publishes with PyPI Trusted Publishing, without tokens: every push builds
 and publishes to TestPyPI (a version already there is skipped); a tag `v*` also publishes to PyPI after TestPyPI.
 
-1. Raise `version` in `pyproject.toml` on a `stage/<task>` branch, open a pull request to `main`, merge after CI.
+1. Raise `version` in `pyproject.toml` on a `stage/<task>` branch. In `CHANGELOG.md`, rename `## [Unreleased]` to
+   `## [<version>] - <yyyy-mm-dd>`, add a new empty `## [Unreleased]` above it and update the links at the end. Open a
+   pull request to `main`, merge after CI.
    The first push of a new version already publishes it to TestPyPI; later pushes with the same version are skipped
    there.
 2. Tag the merged commit and push the tag:
@@ -263,8 +287,8 @@ and publishes to TestPyPI (a version already there is skipped); a tag `v*` also 
    git push origin v<version>
    ```
    Success: the *Release* run of the tag passes `dist`, `publish-testpypi` and `publish-pypi`;
-   `https://pypi.org/p/gridyard` lists the version. The workflow does not compare tag and `version`; PyPI gets the
-   `version` from `pyproject.toml`.
+   `https://pypi.org/p/gridyard` lists the version. If the tag is not `v` and the `version` from `pyproject.toml`,
+   `dist` fails and nothing is published: delete the tag and set it on the right commit.
 3. Pin the new version in the integration (`manifest.json` and `requirements_test.txt`, see its
    [release steps](https://github.com/Gridyard/home-assistant#release)).
 

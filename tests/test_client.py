@@ -12,6 +12,8 @@ from aiohttp.test_utils import TestServer
 from gridyard import (
     ApiUnsupported,
     AuthFailed,
+    CheckCause,
+    CheckResult,
     ConfigConflict,
     DetectPhase,
     DetectResult,
@@ -21,6 +23,7 @@ from gridyard import (
     GridyardClient,
     GridyardError,
     MeterHint,
+    MeterHintReason,
     ProfileUnknown,
     ProfileValue,
     ProfileValues,
@@ -28,6 +31,7 @@ from gridyard import (
     Record,
     Rollback,
     RollbackReason,
+    SelfCheck,
     SessionLost,
     StorageFailed,
     UpdateFailed,
@@ -261,6 +265,26 @@ async def test_state_without_record(
 
     assert state.record is None
     assert state.boot_id == "0123456789abcdef"
+
+
+async def test_state_without_values(
+    gridyard_client: GridyardClient, device: FakeDevice
+) -> None:
+    """Test a record without values and age, before the meter sends any."""
+    response = load_fixture("state.response")
+    record = response["record"]["records"][0]
+    record |= {"quality": "partial", "values": []}
+    del record["age_ms"]
+    device.endpoints["state"] = answer(response)
+
+    state = await gridyard_client.state()
+
+    assert state.record is not None
+    assert state.record.quality is Quality.PARTIAL
+    assert state.record.age_ms is None
+    assert state.record.values == ()
+    assert state.record.power is None
+    assert not state.record.sends_power
 
 
 async def test_state_without_state(
@@ -509,6 +533,60 @@ async def test_profile_values_restart_when_profile_changes(
     assert offsets(device, "profile-values") == [0, 2, 0, 2]
 
 
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        pytest.param(3, 4, id="grows"),
+        pytest.param(5, 3, id="shrinks"),
+        pytest.param(5, 1, id="ends before the next page"),
+        pytest.param(3, 0, id="empty"),
+    ],
+)
+async def test_profile_values_restart_when_length_changes(
+    gridyard_client: GridyardClient, device: FakeDevice, before: int, after: int
+) -> None:
+    """Test the list is read again when a telegram has more or fewer added values.
+
+    The profile stays the same, for example when the meter is unlocked with its PIN.
+    """
+    values = [{"quantity": "energy_import", "tariff": t} for t in range(before)]
+    serve_profile_values(device, values, page_size=2)
+    profile_values = device.endpoints["profile-values"]
+
+    def change_after_first_page(data: bytes) -> bytes:
+        response = profile_values(data)
+        values[:] = [{"quantity": "voltage", "phase": p} for p in range(after)]
+        device.endpoints["profile-values"] = profile_values
+        return response
+
+    device.endpoints["profile-values"] = change_after_first_page
+
+    read = await gridyard_client.profile_values()
+
+    assert [value.quantity for value in read.values] == ["voltage"] * after
+    assert offsets(device, "profile-values")[:3] == [0, 2, 0]
+
+
+async def test_profile_values_added(
+    gridyard_client: GridyardClient, device: FakeDevice
+) -> None:
+    """Test the values the device adds from the telegram are marked, others not."""
+    values = [
+        {"quantity": "energy_import", "required": True, "obis": "1-0:1.8.0"},
+        {"quantity": "power", "obis": "1-0:16.7.0"},
+        {"quantity": "voltage", "phase": 1, "obis": "1-0:32.7.0", "added": True},
+        {"quantity": "frequency", "obis": "1-0:14.7.0", "added": True},
+    ]
+    serve_profile_values(device, values, page_size=3)
+
+    read = await gridyard_client.profile_values()
+
+    assert [value.added for value in read.values] == [False, False, True, True]
+    assert read.values[2] == ProfileValue(
+        "voltage", 0, 1, required=False, obis="1-0:32.7.0", added=True
+    )
+
+
 async def test_profile_values_keep_changing(
     gridyard_client: GridyardClient, device: FakeDevice
 ) -> None:
@@ -523,7 +601,7 @@ async def test_profile_values_keep_changing(
 
     device.endpoints["profile-values"] = change_after_every_page
 
-    with pytest.raises(GridyardError, match="profile changed while reading, 3 times"):
+    with pytest.raises(GridyardError, match="list changed while reading, 3 times"):
         await gridyard_client.profile_values()
 
 
@@ -1323,6 +1401,156 @@ async def test_state_meter_hint(
     assert (await gridyard_client.state()).meter_hint is expected
 
 
+@pytest.mark.parametrize(
+    ("fields", "expected"),
+    [
+        ({}, None),
+        ({"meter_hint_reason": None}, None),
+        ({"meter_hint_reason": "number"}, MeterHintReason.NUMBER),
+        ({"meter_hint_reason": "reading"}, MeterHintReason.READING),
+        ({"meter_hint_reason": "silent"}, MeterHintReason.SILENT),
+        ({"meter_hint_reason": "something_new"}, MeterHintReason.UNKNOWN),
+    ],
+)
+async def test_meter_hint_reason(
+    gridyard_client: GridyardClient,
+    device: FakeDevice,
+    device_state: dict[str, Any],
+    fields: dict[str, Any],
+    expected: MeterHintReason | None,
+) -> None:
+    """Test meter_hint_reason in state and detect-state, also without a hint."""
+    del device_state["state"]["meter_hint_reason"]
+    device_state["state"].update(fields)
+    device.endpoints["detect-state"] = answer(
+        {"api": 1, "detect": None, "meter_hint": None, **fields}
+    )
+
+    state = await gridyard_client.state()
+    detect_state = await gridyard_client.detect_state()
+
+    assert state.meter_hint is None
+    assert state.meter_hint_reason is expected
+    assert detect_state.meter_hint_reason is expected
+
+
+@pytest.mark.usefixtures("device_state")
+async def test_state_check_of_the_contract(gridyard_client: GridyardClient) -> None:
+    """Test the example of the contract: the values of the meter fit together."""
+    state = await gridyard_client.state()
+
+    assert state.meter_hint_reason is None
+    assert state.check is not None
+    assert state.check.result is CheckResult.OK
+    assert state.check.tests["phase_power"] is CheckResult.NOT_CHECKABLE
+    assert state.check.cause is None
+
+
+CHECK = {
+    "result": "mismatch",
+    "tests": {
+        "import": "mismatch",
+        "export": "open",
+        "phases": "not_checkable",
+        "phase_power": "ok",
+        "limits": "ok",
+        "counter": "ok",
+        "complete": "ok",
+    },
+    "cause": "scale",
+    "factor": 10,
+    "direction_bit": None,
+}
+
+
+async def test_state_check(
+    gridyard_client: GridyardClient, device_state: dict[str, Any]
+) -> None:
+    """Test the self-check in state, with every field."""
+    device_state["state"]["check"] = CHECK
+
+    check = (await gridyard_client.state()).check
+
+    assert check == SelfCheck(
+        result=CheckResult.MISMATCH,
+        tests={
+            "import": CheckResult.MISMATCH,
+            "export": CheckResult.OPEN,
+            "phases": CheckResult.NOT_CHECKABLE,
+            "phase_power": CheckResult.OK,
+            "limits": CheckResult.OK,
+            "counter": CheckResult.OK,
+            "complete": CheckResult.OK,
+        },
+        cause=CheckCause.SCALE,
+        factor=10.0,
+        direction_bit=None,
+    )
+
+
+@pytest.mark.parametrize(
+    ("fields", "expected"),
+    [
+        ({"cause": "scale", "factor": 0.000001}, (CheckCause.SCALE, 0.000001, None)),
+        ({"cause": "sign", "direction_bit": 0}, (CheckCause.SIGN, None, 0)),
+        ({"cause": "swapped"}, (CheckCause.SWAPPED, None, None)),
+        ({"cause": "unknown"}, (CheckCause.UNKNOWN, None, None)),
+        ({"cause": "something_new"}, (CheckCause.UNKNOWN, None, None)),
+        ({}, (None, None, None)),
+    ],
+)
+async def test_state_check_cause(
+    gridyard_client: GridyardClient,
+    device_state: dict[str, Any],
+    fields: dict[str, Any],
+    expected: tuple[CheckCause | None, float | None, int | None],
+) -> None:
+    """Test the causes, also an unknown one and missing optional fields."""
+    device_state["state"]["check"] = {"result": "mismatch", **fields}
+
+    check = (await gridyard_client.state()).check
+
+    assert check is not None
+    assert (check.cause, check.factor, check.direction_bit) == expected
+    assert check.tests == {}
+
+
+@pytest.mark.parametrize("fields", [{}, {"check": None}])
+async def test_state_without_check(
+    gridyard_client: GridyardClient,
+    device_state: dict[str, Any],
+    fields: dict[str, Any],
+) -> None:
+    """Test older firmware, and a device that reads no meter."""
+    del device_state["state"]["check"]
+    device_state["state"].update(fields)
+
+    assert (await gridyard_client.state()).check is None
+
+
+async def test_state_check_unknown_result(
+    gridyard_client: GridyardClient, device_state: dict[str, Any]
+) -> None:
+    """Test a result this library does not know, in total and in a test."""
+    device_state["state"]["check"] = {"result": "new", "tests": {"new_test": "new"}}
+
+    check = (await gridyard_client.state()).check
+
+    assert check is not None
+    assert check.result is CheckResult.UNKNOWN
+    assert check.tests == {"new_test": CheckResult.UNKNOWN}
+
+
+async def test_state_check_without_result(
+    gridyard_client: GridyardClient, device_state: dict[str, Any]
+) -> None:
+    """Test a self-check without its required result is an error."""
+    device_state["state"]["check"] = {"tests": {}}
+
+    with pytest.raises(GridyardError, match="unexpected response"):
+        await gridyard_client.state()
+
+
 async def test_state_detect_without_phase(
     gridyard_client: GridyardClient, device_state: dict[str, Any]
 ) -> None:
@@ -1517,6 +1745,24 @@ async def test_wait_for_detect_login_interrupted(
 
     assert status.result is DetectResult.SAME
     assert device.interrupted_logins == 0
+
+
+@pytest.mark.usefixtures("fast_detect")
+async def test_wait_for_detect_closed_websession(
+    gridyard_client: GridyardClient,
+    device: FakeDevice,
+    device_state: dict[str, Any],
+    websession: aiohttp.ClientSession,
+) -> None:
+    """Test the wait ends once the HTTP session is closed, not after its time limit."""
+    serve_detect_steps(device, device_state, [RUNNING])
+    connector = websession.connector
+
+    # Home Assistant detaches its sessions like this when it stops.
+    with pytest.raises(GridyardError, match="HTTP session is closed"):
+        await gridyard_client.wait_for_detect(lambda _status: websession.detach())
+
+    await connector.close()
 
 
 @pytest.mark.usefixtures("fast_detect")

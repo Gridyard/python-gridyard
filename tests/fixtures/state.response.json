@@ -137,6 +137,22 @@
     },
     "detect": null,
     "meter_hint": null,
+    "meter_hint_reason": null,
+    "check": {
+      "result": "ok",
+      "tests": {
+        "import": "ok",
+        "export": "ok",
+        "phases": "ok",
+        "phase_power": "not_checkable",
+        "limits": "ok",
+        "counter": "ok",
+        "complete": "ok"
+      },
+      "cause": null,
+      "factor": null,
+      "direction_bit": null
+    },
     "rollback": null,
     "diag": {
       "reset_reason": "poweron",

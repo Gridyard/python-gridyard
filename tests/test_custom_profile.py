@@ -1,5 +1,6 @@
 """Test reading the codes of the telegram and storing a custom profile."""
 
+import asyncio
 import json
 from collections.abc import Callable
 from dataclasses import replace
@@ -219,62 +220,16 @@ async def test_supports_custom_profiles(
     assert not await gridyard_client.supports_custom_profiles()
 
 
-# Code, unit, and what it means as (quantity, tariff, phase). The first block occurs in
-# the profile catalog with this meaning.
-SUGGESTIONS = [
-    ("1-0:1.8.0", "Wh", ("energy_import", 0, 0)),
-    ("1-0:1.8.1", "Wh", ("energy_import", 1, 0)),
-    ("1-1:2.8.2", "Wh", ("energy_export", 2, 0)),
-    ("2.8.0", "Wh", ("energy_export", 0, 0)),
-    ("1-0:3.8.1", "varh", ("reactive_energy_import", 1, 0)),
-    ("1-0:1.7.0", "W", ("power_import", 0, 0)),
-    ("1-0:1.7.255", "W", ("power_import", 0, 0)),
-    ("1-0:2.7.0", "W", ("power_export", 0, 0)),
-    ("1-0:16.7.0", "W", ("power", 0, 0)),
-    ("1-0:36.7.0", "W", ("power", 0, 1)),
-    ("1-0:56.7.0", "W", ("power", 0, 2)),
-    ("1-0:76.7.0", "W", ("power", 0, 3)),
-    ("1-0:21.7.0", "W", ("power_import", 0, 1)),
-    ("61.7.255", "W", ("power_import", 0, 3)),
-    ("1-0:32.7.0", "V", ("voltage", 0, 1)),
-    ("1-0:71.7.0", "A", ("current", 0, 3)),
-    ("1-0:14.7.0", "Hz", ("frequency", 0, 0)),
-    ("1-0:81.7.4", "°", ("phase_angle", 0, 1)),
-    ("1-0:81.7.15", "°", ("phase_angle", 0, 2)),
-    ("1-0:81.7.26", "°", ("phase_angle", 0, 3)),
-    ("1.8.1*0", "Wh", ("energy_import", 1, 0)),
-    # By the standard, not in the catalog.
-    ("1-0:22.7.0", "W", ("power_export", 0, 1)),
-    ("1-0:9.7.0", "VA", ("apparent_power", 0, 0)),
-    ("1-0:33.7.0", None, ("power_factor", 0, 1)),
-    # Unclear: other unit, past billing period, other medium or quantity, tariff of
-    # an instantaneous value, angle between voltages, no line, no code.
-    ("1-0:1.8.0", "varh", None),
-    ("1-0:1.8.0", None, None),
-    ("1-0:1.8.0*1", "Wh", None),
-    ("7-0:1.8.0", "Wh", None),
-    ("1-0:1.6.0", "W", None),
-    ("1-0:1.8.10", "Wh", None),
-    ("1-0:16.7.1", "W", None),
-    ("1-0:81.7.1", "°", None),
-    ("1-0:91.7.0", "A", None),
-    ("1-0:0.8.0", "Wh", None),
-    ("C.7.0", None, None),
-    (None, None, None),
-]
-
-
-@pytest.mark.parametrize(("obis", "unit", "meaning"), SUGGESTIONS)
-def test_suggestion(
-    obis: str | None, unit: str | None, meaning: tuple[str, int, int] | None
-) -> None:
+@pytest.mark.parametrize("code", load_fixture("obis-values")["codes"])
+def test_suggestion(code: dict[str, Any]) -> None:
     """Test what a code means, and that unclear ones are not guessed."""
-    value = TelegramCode(obis, None, unit, Decimal(1)).suggestion
+    value = TelegramCode(code["obis"], None, code["unit"], Decimal(1)).suggestion
 
-    if meaning is None:
+    if code["quantity"] is None:
         assert value is None
     else:
-        assert value == ProfileValue(*meaning, required=False, obis=obis)
+        meaning = (code["quantity"], code["tariff"], code["phase"])
+        assert value == ProfileValue(*meaning, required=False, obis=code["obis"])
 
 
 def telegram(*obis: str, **changes: Any) -> Telegram:
@@ -408,6 +363,39 @@ async def test_set_custom_profile_lost_answer(
 
     assert stored.id == CUSTOM
     assert len(store.definitions) == 1
+
+
+@pytest.mark.parametrize("trouble", ["login_paused", "interrupted_logins"])
+async def test_set_custom_profile_lost_answer_while_restarting(
+    gridyard_client: GridyardClient,
+    device: FakeDevice,
+    store: ProfileStore,
+    trouble: str,
+) -> None:
+    """Test the wait goes on if the answer is lost and the device takes no login yet."""
+    await gridyard_client.custom_profile()
+    handle = store.handle
+
+    def lose(data: bytes) -> bytes:
+        if "definition" in json.loads(data):
+            device.lost_responses = 1
+            setattr(device, trouble, 2)
+            asyncio.get_running_loop().call_later(0.1, setattr, device, trouble, 0)
+        return handle(data)
+
+    device.endpoints["custom-profile"] = lose
+
+    stored = await gridyard_client.set_custom_profile(
+        load_fixture("custom-profile.request")["definition"]
+    )
+
+    assert stored.id == CUSTOM
+    assert len(store.definitions) == 1
+
+    await gridyard_client.delete_custom_profile(CUSTOM)
+
+    assert len(store.definitions) == 2
+    assert store.stored is None
 
 
 async def test_set_custom_profile_other_profile(
@@ -664,6 +652,22 @@ def test_edit_required() -> None:
     assert "1-0:2.8.8" not in required
 
 
+def test_edit_added_value() -> None:
+    """Test a value the device added goes into a definition without its mark.
+
+    The device rejects a definition with it.
+    """
+    voltage = ProfileValue(
+        "voltage", 0, 1, required=False, obis="1-0:32.7.0", added=True
+    )
+    profile = stored_profile(READING)
+
+    assert profile.edit("Neu", [*profile.values, voltage])["values"] == [
+        {"quantity": "energy_import", "required": True, "obis": "1-0:1.8.0"},
+        {"quantity": "voltage", "phase": 1, "obis": "1-0:32.7.0"},
+    ]
+
+
 @pytest.mark.parametrize(
     "case",
     [
@@ -730,14 +734,18 @@ def sample(status: int | None, power: str = "1234") -> Telegram:
     ("importing", "exporting", "bit"),
     [
         (0x10104, 0x10904, 11),
-        (0x8000000000000000, 0x8000000000000800, 11),
-        (0, 0x8000000000000000, 63),
+        (0x8000000000000004, 0x8000000000000804, 11),
         (0x1C0104, 0x1C7904, 11),
         (0x4, 0x904, 11),
         (0x1C0104, 0x1C1104, None),
-        (0x10100, 0x10904, None),
-        (0x1, 0x61, None),
+        (0x4, 0x8000000000000004, None),
+        (0x182, 0x1A2, 5),
         (0x80, 0x20, 5),
+        (0x1, 0x61, None),
+        (0x182, 0x982, None),
+        (0x182, 0x9A2, 5),
+        (0x80, 0x904, None),
+        (0x104, 0x9A2, None),
         (0x10104, 0x10104, None),
         (0x10904, 0x10104, None),
         (None, None, None),
@@ -747,13 +755,17 @@ def sample(status: int | None, power: str = "1234") -> Telegram:
     ids=[
         "holley",
         "64-bit",
-        "highest-bit",
-        "fnn-all-lines",
-        "fnn-from-standstill",
-        "fnn-one-line",
-        "fnn-mark-only-exporting",
-        "two-bits",
-        "one-on-one-off",
+        "new-all-lines",
+        "new-from-standstill",
+        "new-one-line",
+        "new-other-bit",
+        "old",
+        "old-one-on-one-off",
+        "old-two-bits",
+        "old-bit-of-new",
+        "old-with-bit-of-new",
+        "old-then-new",
+        "new-then-old",
         "same",
         "mixed-up",
         "no-status",
@@ -807,6 +819,49 @@ def test_compare_power_sign_several_codes() -> None:
     assert other == PowerSign()
 
 
+@pytest.mark.parametrize(
+    ("sent", "status"),
+    [
+        (["1-0:1.8.0*96", "1-0:1.8.0"], "1-0:1.8.0"),
+        (["1-0:1.8.0", "1-0:1.8.0*96"], "1-0:1.8.0"),
+        (["1-0:1.8.0*96"], "1-0:1.8.0*96"),
+    ],
+    ids=["past-first", "past-last", "past-only"],
+)
+def test_compare_power_sign_past_period(sent: list[str], status: str) -> None:
+    """Test the present value and its status word decide, not a past billing period.
+
+    That one keeps the status word it was stored with, and its power has no meaning.
+    """
+
+    def period(present: int, power: str) -> Telegram:
+        def code(obis: str, unit: str, value: str) -> TelegramCode:
+            past = "*" in obis and len(sent) > 1
+            return TelegramCode(
+                obis,
+                None,
+                unit,
+                Decimal(-7 if past else value),
+                0x904 if past else present,
+            )
+
+        return telegram(
+            codes=tuple(
+                code(obis.replace("1.8.0", name), unit, value)
+                for obis in sent
+                for name, unit, value in (("1.8.0", "Wh", "9"), ("16.7.0", "W", power))
+            )
+        )
+
+    drawing, feeding = period(0x104, "300"), period(0x904, "200")
+
+    sign = compare_power_sign(POWER, drawing, feeding)
+
+    assert sign == PowerSign(direction=Direction(status, 11))
+    assert feeding.power(POWER, sign.direction) == Decimal(-200)
+    assert drawing.power(POWER, sign.direction) == Decimal(300)
+
+
 def test_power_with_direction() -> None:
     """Test the power gets its sign as on the device."""
     assert sample(0x904).power(POWER, BIT_11) == Decimal(-1234)
@@ -816,9 +871,65 @@ def test_power_with_direction() -> None:
     assert sample(0x904, "-5").power(POWER, BIT_11) == Decimal(-5)
     assert str(sample(0x904, "0").power(POWER, BIT_11)) == "0"
     assert telegram().power(POWER, BIT_11) is None
+    # The smallest number of the device keeps its value.
+    smallest = str(-(2**63))
+    assert sample(0x804, smallest).power(POWER, BIT_11) == Decimal(smallest)
+    other = Direction("1-0:2.8.0", 11)
+    assert sample(0x904).power(POWER, other) == Decimal(1234)
     # The first code with a status word counts, also behind one without.
     assert sample(0x904).status("1.8.0") == 0x904
     assert sample(0x904).status("1-0:2.8.0") is None
+
+
+@pytest.mark.parametrize(
+    ("bit", "status", "power"),
+    [
+        (5, 0x1A2, -1234),
+        (5, 0x182, 1234),
+        (5, 0x1C0904, -1234),
+        (5, 0x1C0104, 1234),
+        (5, 0x1C0124, -1234),
+        (11, 0x1C7904, -1234),
+        (11, 0x1C0104, 1234),
+        (11, 0x982, 1234),
+        (12, 0x10904, 1234),
+        (11, 0x8000000000000804, -1234),
+        (63, 0x8000000000000804, -1234),
+        (64, 0x8000000000000804, 1234),
+    ],
+)
+def test_direction_follows_status_version(bit: int, status: int, power: int) -> None:
+    """Test the bit counts by the version of the status word, as on the device.
+
+    In the new version the device reads bit 11 instead of a bit of the old one; in the
+    old version a bit from 8 on means something else.
+    """
+    read = sample(status).power(POWER, Direction("1-0:1.8.0", bit))
+
+    assert read == Decimal(power)
+
+
+@pytest.mark.parametrize(
+    ("status", "bits"),
+    [(0x1C7904, {11}), (0x1C0104, set()), (0xFFFF01A2, {1, 5, 7})],
+    ids=["new", "new-importing", "old"],
+)
+def test_suggested_bits(status: int, bits: set[int]) -> None:
+    """Test a comparison suggests only bits that make the power negative."""
+    before = status & 0xFF if status & 0xFF == 0x4 else 0
+    suggested = set()
+    for bit in range(64):
+        sign = compare_power_sign(
+            POWER, sample(before), sample(before | status & 1 << bit)
+        )
+        if sign.direction is not None:
+            suggested.add(sign.direction.bit)
+
+    assert suggested == bits
+    for bit in bits:
+        direction = Direction("1-0:1.8.0", bit)
+        assert sample(status).power(POWER, direction) == Decimal(-1234)
+        assert sample(before).power(POWER, direction) == Decimal(1234)
 
 
 def proposed_telegram() -> Telegram:
@@ -840,7 +951,7 @@ def test_proposal() -> None:
     reading = {
         **READING,
         "quirks": {**READING["quirks"], "newer": "4711"},
-        "model": "Keller Lorenz",
+        "model": "Basement tenant",
         "newer": 1,
     }
 
@@ -982,14 +1093,69 @@ def test_find_without_unit(family: str, *, found: bool) -> None:
     )
 
 
+# Codes the meter sends, family, and the one the device reads for 1-0:1.8.0.
+PERIODS = {
+    "past-first": (["1-0:1.8.0*96", "1-0:1.8.0"], "sml", "1-0:1.8.0"),
+    "past-last": (["1-0:1.8.0", "1-0:1.8.0*96"], "sml", "1-0:1.8.0"),
+    "past-only": (["1-0:1.8.0*96"], "sml", "1-0:1.8.0*96"),
+    "two-past": (["1-0:1.8.0*96", "1-0:1.8.0*97"], "sml", "1-0:1.8.0*96"),
+    "present-as-255": (["1-0:1.8.0*96", "1-0:1.8.0*255"], "sml", "1-0:1.8.0*255"),
+    "dlms-past-first": (["1-0:1.8.0*96", "1-0:1.8.0"], "dlms", "1-0:1.8.0*96"),
+    "iec-past-first": (["1-0:1.8.0*96", "1-0:1.8.0"], "iec62056-21", "1-0:1.8.0"),
+    "iec-past-only": (["1-0:1.8.0*96"], "iec62056-21", None),
+}
+
+
+@pytest.mark.parametrize("case", PERIODS.values(), ids=PERIODS.keys())
+def test_find_past_period(case: tuple[list[str], str, str | None]) -> None:
+    """Test SML takes the present value before those of past billing periods.
+
+    DLMS takes the first one, and IEC 62056-21 compares F.
+    """
+    sent, family, read = case
+    codes = tuple(
+        TelegramCode(code, None, "Wh", Decimal(n), n) for n, code in enumerate(sent, 1)
+    )
+    source = telegram(codes=codes, family=family)
+    value = ProfileValue("energy_import", 0, 0, required=True, obis="1-0:1.8.0")
+    expected = next((code for code in codes if code.obis == read), None)
+
+    assert source.find(value) == expected
+    assert source.status("1-0:1.8.0") == (expected and expected.status)
+
+
+def test_find_past_period_with_other_unit() -> None:
+    """Test the present value counts also if the device cannot read it."""
+    codes = (
+        TelegramCode("1-0:1.8.0*96", None, "Wh", Decimal(1)),
+        TelegramCode("1-0:1.8.0", None, "varh", Decimal(2)),
+    )
+    value = ProfileValue("energy_import", 0, 0, required=True, obis="1-0:1.8.0")
+
+    assert telegram(codes=codes).find(value) is None
+
+
+def test_status_past_period() -> None:
+    """Test a status word only at the past billing period still counts."""
+    source = telegram(
+        codes=(
+            TelegramCode("1-0:1.8.0", None, "Wh", Decimal(2)),
+            TelegramCode("1-0:1.8.0*96", None, "Wh", Decimal(1), 0x904),
+        )
+    )
+
+    assert source.status("1-0:1.8.0") == 0x904
+
+
 @pytest.mark.parametrize(
     ("family", "obis"),
-    [("sml", []), ("dlms", []), ("iec62056-21", ["1-0:1.8.0"])],
+    [("sml", ["1-0:1.8.0"]), ("dlms", []), ("iec62056-21", ["1-0:1.8.0"])],
 )
 def test_suggestions_as_read(family: str, obis: list[str]) -> None:
     """Test no value is suggested with a reading that the device would not take.
 
-    SML and DLMS ignore F, so the past billing period hides the present value.
+    DLMS takes the first code whatever its F, so there the past billing period hides the
+    present value.
     """
     source = telegram("1-0:1.8.0*1", "1-0:1.8.0", family=family)
 

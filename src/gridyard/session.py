@@ -158,7 +158,8 @@ class DeviceSession:
         After a failed request the session is set up again, and an idempotent
         request is sent once more. Any other request is not repeated, because the
         device may have applied it before the response got lost; SessionLost tells
-        the caller to check the device state instead.
+        the caller to check the device state instead. The next request then sets up
+        the session: right now the device may restart because of this one.
         """
         async with self._lock:
             if self._security is None:
@@ -166,13 +167,14 @@ class DeviceSession:
             try:
                 return await self._exchange(endpoint, data)
             except _TransportError as err:
-                first_error = err
+                if not idempotent:
+                    self._security = None
+                    msg = (
+                        f"{endpoint}: session lost, "
+                        "the device may have applied the request"
+                    )
+                    raise SessionLost(msg) from err
             await self._connect()
-            if not idempotent:
-                msg = (
-                    f"{endpoint}: session lost, the device may have applied the request"
-                )
-                raise SessionLost(msg) from first_error
             try:
                 return await self._exchange(endpoint, data)
             except _TransportError as err:
@@ -193,6 +195,7 @@ class DeviceSession:
         url = self._base_url / endpoint
         client_timeout = aiohttp.ClientTimeout(total=time_limit_s)
         async with self._lock:
+            self._check_open(endpoint)
             try:
                 async with self._websession.post(
                     url, data=body, headers=headers, timeout=client_timeout
@@ -285,6 +288,7 @@ class DeviceSession:
         if self._cookie is not None:
             headers["Cookie"] = self._cookie
         url = self._base_url / endpoint
+        self._check_open(endpoint)
         try:
             async with self._websession.post(
                 url, data=data, headers=headers, timeout=self._timeout
@@ -306,6 +310,16 @@ class DeviceSession:
         if set_cookie is not None:
             self._cookie = set_cookie.split(";", 1)[0]
         return body
+
+    def _check_open(self, endpoint: str) -> None:
+        """Raise if the websession is closed, for example because the program ends.
+
+        aiohttp would raise RuntimeError. This is no CannotConnect: no later request
+        can work either, so waiting for the device has to end.
+        """
+        if self._websession.closed:
+            msg = f"{endpoint}: the HTTP session is closed"
+            raise GridyardError(msg)
 
 
 def _closed_by_device(err: Exception) -> bool:

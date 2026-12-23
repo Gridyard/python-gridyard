@@ -99,6 +99,61 @@ class MeterHint(StrEnum):
         return cls.UNKNOWN
 
 
+class MeterHintReason(StrEnum):
+    """What the device noticed; UNKNOWN stands for a reason unknown to this library.
+
+    NUMBER: the meter reports another meter number. READING: the meter reading jumped.
+    SILENT: no valid values for 30 min although a signal arrives. READING without a
+    hint means that the meter number is still the same, so it is no new meter.
+    """
+
+    NUMBER = "number"
+    READING = "reading"
+    SILENT = "silent"
+    UNKNOWN = "unknown"
+
+    @classmethod
+    def _missing_(cls, _value: object) -> MeterHintReason:
+        return cls.UNKNOWN
+
+
+class CheckResult(StrEnum):
+    """Result of the self-check; UNKNOWN stands for one unknown to this library.
+
+    OPEN: no result yet, also for a while after a restart of the device.
+    NOT_CHECKABLE: the meter does not send the values the check needs.
+    """
+
+    OPEN = "open"
+    OK = "ok"
+    MISMATCH = "mismatch"
+    NOT_CHECKABLE = "not_checkable"
+    UNKNOWN = "unknown"
+
+    @classmethod
+    def _missing_(cls, _value: object) -> CheckResult:
+        return cls.UNKNOWN
+
+
+class CheckCause(StrEnum):
+    """Why the values do not fit together.
+
+    SCALE: the power is wrong by a power of ten, see SelfCheck.factor. SIGN: the sign
+    of the power is missing or wrong. SWAPPED: the readings for import and export are
+    swapped. UNKNOWN is a cause of the device, and stands for one this library does
+    not know.
+    """
+
+    SCALE = "scale"
+    SIGN = "sign"
+    SWAPPED = "swapped"
+    UNKNOWN = "unknown"
+
+    @classmethod
+    def _missing_(cls, _value: object) -> CheckCause:
+        return cls.UNKNOWN
+
+
 class RollbackReason(StrEnum):
     """Why the device discarded a trial boot; UNKNOWN stands for a reason unknown here.
 
@@ -135,6 +190,40 @@ class Rollback:
         return cls(
             version=data["version"],
             reason=None if reason is None else RollbackReason(reason),
+        )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class SelfCheck:
+    """Whether the values of the meter fit together, as the device checks itself.
+
+    tests has the result of each test by its name, such as import: the power against
+    the growth of the meter reading. cause is None unless the result is MISMATCH.
+    factor comes with SCALE: the power is that many times what fits the reading, 10
+    is ten times too high. direction_bit comes with SIGN, if the device found the bit
+    of the status word that tells the direction, as in Direction.
+    """
+
+    result: CheckResult
+    tests: dict[str, CheckResult]
+    cause: CheckCause | None
+    factor: float | None
+    direction_bit: int | None
+
+    @classmethod
+    def from_json(cls, data: dict[str, Any]) -> SelfCheck:
+        """Parse the check field of state."""
+        cause = data.get("cause")
+        factor = data.get("factor")
+        return cls(
+            result=CheckResult(data["result"]),
+            tests={
+                name: CheckResult(result)
+                for name, result in (data.get("tests") or {}).items()
+            },
+            cause=None if cause is None else CheckCause(cause),
+            factor=None if factor is None else float(factor),
+            direction_bit=data.get("direction_bit"),
         )
 
 
@@ -181,6 +270,18 @@ def _meter_hint_from_json(data: dict[str, Any]) -> MeterHint | None:
     return None if hint is None else MeterHint(hint)
 
 
+def _meter_hint_reason_from_json(data: dict[str, Any]) -> MeterHintReason | None:
+    """Parse the meter_hint_reason field; null and firmware without it give None."""
+    reason = data.get("meter_hint_reason")
+    return None if reason is None else MeterHintReason(reason)
+
+
+def _check_from_json(data: dict[str, Any]) -> SelfCheck | None:
+    """Parse the check field; null and firmware without it give None."""
+    check = data.get("check")
+    return None if check is None else SelfCheck.from_json(check)
+
+
 def _rollback_from_json(data: dict[str, Any]) -> Rollback | None:
     """Parse the rollback field; null and firmware without it give None."""
     rollback = data.get("rollback")
@@ -193,12 +294,15 @@ class DetectState:
 
     detect: DetectStatus | None
     meter_hint: MeterHint | None
+    meter_hint_reason: MeterHintReason | None = None
 
     @classmethod
     def from_json(cls, data: dict[str, Any]) -> DetectState:
         """Parse a detect-state response."""
         return cls(
-            detect=_detect_from_json(data), meter_hint=_meter_hint_from_json(data)
+            detect=_detect_from_json(data),
+            meter_hint=_meter_hint_from_json(data),
+            meter_hint_reason=_meter_hint_reason_from_json(data),
         )
 
 
@@ -271,6 +375,8 @@ class ProfileValue:
     """Value a meter profile reads; tariff and phase as in Value.
 
     required: part of every complete record; without it the quality is PARTIAL.
+    added: the profile lacks it, but the last telegram had it and the OBIS standard
+    says what it means. Such a value is never required.
     The device finds the value in the telegram by its OBIS code, or by its position
     if the meter sends no codes; both are None for M-Bus and Kamstrup.
     """
@@ -281,6 +387,7 @@ class ProfileValue:
     required: bool
     obis: str | None = None
     position: int | None = None
+    added: bool = False
 
     @classmethod
     def from_json(cls, data: dict[str, Any]) -> ProfileValue:
@@ -292,10 +399,11 @@ class ProfileValue:
             required=data.get("required", False),
             obis=data.get("obis"),
             position=data.get("position"),
+            added=data.get("added", False),
         )
 
     def to_json(self) -> dict[str, Any]:
-        """Return the value for the definition of a custom profile."""
+        """Return the value for the definition of a custom profile, without added."""
         fields = {
             "quantity": self.quantity,
             "tariff": self.tariff or None,
@@ -313,6 +421,10 @@ class ProfileValues:
 
     profile_id is None on a device without profile, which reads no values. A meter
     may send fewer values, for example no power until it is unlocked with its PIN.
+
+    It may also send more: the device adds those the OBIS standard defines, marked as
+    added. They come from the last telegram, so the list can change, and a Record can
+    have a value that is not in it yet.
     """
 
     profile_id: str | None
@@ -334,7 +446,7 @@ class ProfileValues:
 
     @property
     def reads_power(self) -> bool:
-        """Return if the profile reads any active power, also only for one phase.
+        """Return if the device reads any active power, also only for one phase.
 
         The counterpart of Record.sends_power: if this is true and that is false, the
         meter is probably locked by its PIN. The device decides the same way (reduced).
@@ -419,10 +531,14 @@ def _combine(added: list[Value | None], subtracted: list[Value | None]) -> Value
 
 @dataclass(frozen=True, slots=True)
 class Record:
-    """Latest record of the meter."""
+    """Latest record of the meter.
+
+    age_ms is None in a record without values: the device leaves it out until the
+    meter sends something the profile reads, for example right after a change.
+    """
 
     quality: Quality
-    age_ms: int
+    age_ms: int | None
     profile_id: str
     values: tuple[Value, ...]
 
@@ -462,7 +578,7 @@ class Record:
         )
         return cls(
             quality=Quality(data["quality"]),
-            age_ms=data["age_ms"],
+            age_ms=data.get("age_ms"),
             profile_id=data["profile"]["id"],
             values=values,
         )
@@ -531,6 +647,14 @@ _PROPOSED = ("family", "serial", "request", "encrypted")
 # the meter number.
 _MEASURED_MAX = 92
 _NOT_MEASURED = 42
+# The status word of an SML meter comes in two versions. In the new one, by the FNN
+# specification for basic meters (chapter 5.1.6), the lowest byte is always 04. Bit 11
+# is the direction of the total there and 12 to 14 are those of L1 to L3: feeding in
+# often changes several bits, or only one of a line. In the old one only the bits of the
+# lowest byte can be the direction.
+_NEW_STATUS = 0x04
+_NEW_STATUS_TOTAL = 11
+_OLD_STATUS_BITS = 8
 
 
 def proposal_name_valid(name: str) -> bool:
@@ -647,11 +771,23 @@ class Direction:
     """Bit of a status word that says in which direction the power flows.
 
     Some SML meters send their power without a sign. The device makes the total power
-    negative while the bit is set in the status word of the code status.
+    negative while the bit is set in the status word of the code status. Bits 0 to 7
+    belong to the old version of the status word, the others to the new one, whose
+    lowest byte is 04. In the new version the device reads bit 11 instead of a bit of
+    the old one; in the old version a bit of the new one does not count.
     """
 
     status: str
     bit: int
+
+    def feeds_in(self, status: int) -> bool:
+        """Return if this status word says for the device that power is fed in."""
+        bit = self.bit
+        if _is_new_status(status):
+            bit = _NEW_STATUS_TOTAL if bit < _OLD_STATUS_BITS else bit
+        elif bit >= _OLD_STATUS_BITS:
+            return False
+        return bool(status >> bit & 1)
 
     def to_json(self) -> dict[str, Any]:
         """Return the bit for the definition of a custom profile."""
@@ -704,8 +840,8 @@ class Telegram:
 
         A quantity with the same tariff and phase counts once, as in a profile;
         a code without *F wins, since *0 can also be a past billing period. A code that
-        the device would not read, because another one before it matches too, is left
-        out: its reading would not be that of the profile.
+        the device would not read, because it takes another one that matches too, is
+        left out: its reading would not be that of the profile.
         """
         found: dict[tuple[str, int, int], tuple[ProfileValue, TelegramCode]] = {}
         for code in sorted(self.codes, key=lambda code: "*" in (code.obis or "")):
@@ -730,27 +866,31 @@ class Telegram:
         """Return the code a profile reads for value, None if there is none.
 
         Codes match as on the device: one without A-B: fits any, and only IEC 62056-21
-        compares F. The first match counts, and only if its unit fits the quantity and
-        its exponent is within ±9; DLMS also takes a value that comes without unit.
+        compares F. Of several matches the first counts, for SML the first present value
+        (without *F) before those of past billing periods. The device reads it only if
+        its unit fits the quantity and its exponent is within ±9; DLMS also takes a
+        value that comes without unit.
         """
-        for code in self.codes:
-            if value.obis is None or code.obis is None:
-                if value.obis == code.obis and value.position == code.position:
-                    return code
-            elif self._same_code(value.obis, code.obis):
-                return code if self._readable(value, code) else None
-        return None
+        if value.obis is None:
+            return next(
+                (
+                    code
+                    for code in self.codes
+                    if code.obis is None and code.position == value.position
+                ),
+                None,
+            )
+        code = self._match(value.obis, self.codes)
+        return code if code is not None and self._readable(value, code) else None
 
     def status(self, obis: str) -> int | None:
-        """Return the status word the device reads for obis: the first that fits."""
-        for code in self.codes:
-            if (
-                code.status is not None
-                and code.obis is not None
-                and self._same_code(obis, code.obis)
-            ):
-                return code.status
-        return None
+        """Return the status word the device reads for obis.
+
+        Codes match as in find(), but those without a status word do not count.
+        """
+        with_status = [code for code in self.codes if code.status is not None]
+        code = self._match(obis, with_status)
+        return None if code is None else code.status
 
     def power(self, value: ProfileValue, direction: Direction | None) -> Decimal | None:
         """Return the total power as a profile with this direction bit reads it.
@@ -761,9 +901,20 @@ class Telegram:
         if code is None:
             return None
         status = None if direction is None else self.status(direction.status)
-        if status is not None and status >> direction.bit & 1:
-            return -abs(code.value)
+        if status is not None and code.value > 0 and direction.feeds_in(status):
+            return -code.value
         return code.value
+
+    def _match(self, obis: str, codes: Sequence[TelegramCode]) -> TelegramCode | None:
+        """Return the code the device takes for obis among codes."""
+        first = None
+        for code in codes:
+            if code.obis is None or not self._same_code(obis, code.obis):
+                continue
+            if self.family != "sml" or _obis_groups(code.obis)[2] == _OBIS_NONE:
+                return code
+            first = first or code
+        return first
 
     def _readable(self, value: ProfileValue, code: TelegramCode) -> bool:
         if abs(code.value.as_tuple().exponent) > _EXPONENT_MAX:
@@ -800,13 +951,6 @@ class Telegram:
         return definition
 
 
-# Meters by the FNN specification for basic meters (chapter 5.1.6) have 04 in the lowest
-# byte of the status word. Bit 11 is the direction of the total there and 12 to 14 are
-# those of L1 to L3: feeding in often changes several bits, or only one of a line.
-_FNN_MARK = 0x04
-_FNN_TOTAL = 1 << 11
-
-
 @dataclass(frozen=True, slots=True)
 class PowerSign:
     """What two telegrams tell about the sign of the total power.
@@ -819,14 +963,19 @@ class PowerSign:
     direction: Direction | None = None
 
 
+def _is_new_status(status: int) -> bool:
+    return status & 0xFF == _NEW_STATUS
+
+
 def _turned_on(before: int | None, after: int | None) -> list[int]:
-    """Return the bits that are set only in after, for an FNN meter only the total."""
+    """Return the bits set only in after that the device reads as the direction."""
     if before is None or after is None:
         return []
-    bits = after & ~before
-    if before & 0xFF == after & 0xFF == _FNN_MARK:
-        bits &= _FNN_TOTAL
-    return [bit for bit in range(bits.bit_length()) if bits >> bit & 1]
+    is_new = _is_new_status(after)
+    if _is_new_status(before) != is_new:
+        return []
+    bits = (_NEW_STATUS_TOTAL,) if is_new else range(_OLD_STATUS_BITS)
+    return [bit for bit in bits if after >> bit & 1 and not before >> bit & 1]
 
 
 def compare_power_sign(
@@ -834,9 +983,10 @@ def compare_power_sign(
 ) -> PowerSign:
     """Compare a telegram from while the household draws power with one from feeding in.
 
-    value is that of the total power in the profile. A bit counts only if it is the only
-    one that is set while feeding in and not while drawing; a wrong one would turn the
-    sign at the wrong time. At 0 W while feeding in there is none.
+    value is that of the total power in the profile. A bit counts only if the device
+    reads it as the direction (see Direction) and it is the only one that is set while
+    feeding in and not while drawing; a wrong one would turn the sign at the wrong time.
+    At 0 W while feeding in there is none.
     """
     bought, fed = importing.find(value), exporting.find(value)
     if bought is None or fed is None:
@@ -845,12 +995,13 @@ def compare_power_sign(
         return PowerSign(signed=True)
     if not fed.value:
         return PowerSign()
-    # The same status word is often at several codes; the first one counts.
+    # The same status word is often at several codes; the first one counts, a present
+    # value before those of past billing periods.
+    codes = [code.obis for code in exporting.codes if code.obis is not None]
     found = [
-        Direction(code.obis, bit)
-        for code in exporting.codes
-        if code.obis is not None
-        for bit in _turned_on(importing.status(code.obis), exporting.status(code.obis))
+        Direction(obis, bit)
+        for obis in sorted(codes, key=lambda obis: "*" in obis)
+        for bit in _turned_on(importing.status(obis), exporting.status(obis))
     ]
     clear = len({direction.bit for direction in found}) == 1
     return PowerSign(direction=found[0] if clear else None)
@@ -1021,6 +1172,8 @@ class State:
     detect: DetectStatus | None
     meter_hint: MeterHint | None
     rollback: Rollback | None = None
+    meter_hint_reason: MeterHintReason | None = None
+    check: SelfCheck | None = None
 
     @classmethod
     def from_json(cls, data: dict[str, Any]) -> State:
@@ -1031,7 +1184,9 @@ class State:
         the meter service runs with, None without one. Firmware that predates
         variants sends no variant; firmware that predates meter detection sends
         neither detect nor meter_hint. rollback is the trial boot the device
-        discarded, None without one and from firmware that predates it.
+        discarded, None without one and from firmware that predates it, like
+        meter_hint_reason and check. check is also None while the device reads no
+        meter, such as without a profile.
         """
         live = data["record"]
         records = live["records"] if live is not None else []
@@ -1052,6 +1207,8 @@ class State:
             detect=_detect_from_json(state),
             meter_hint=_meter_hint_from_json(state),
             rollback=_rollback_from_json(state),
+            meter_hint_reason=_meter_hint_reason_from_json(state),
+            check=_check_from_json(state),
         )
 
 

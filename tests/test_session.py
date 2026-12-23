@@ -2,7 +2,7 @@
 
 import hashlib
 import json
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -22,6 +22,7 @@ from gridyard import (
     SetupCodeRequired,
     local_password_valid,
 )
+from gridyard.client import WAIT_ERRORS
 
 from .conftest import SETUP_CODE, TIMEOUT_S
 from .device import FakeDevice
@@ -347,6 +348,29 @@ async def test_lost_response_does_not_repeat_change(
     assert await session.request("echo", b"check") == b"check"
 
 
+async def test_lost_response_to_change_while_restarting(
+    device: FakeDevice, make_session: Callable[..., DeviceSession]
+) -> None:
+    """Test a lost response raises SessionLost also if the device takes no login.
+
+    It restarts because of the change. The caller has to know that the request may have
+    arrived, not that a login fails.
+    """
+    session = make_session()
+    await session.connect()
+    device.lost_responses = 1
+    device.login_paused = True
+
+    with pytest.raises(SessionLost):
+        await session.request("echo", DATA, idempotent=False)
+    with pytest.raises(LoginPaused):
+        await session.request("echo", b"check")
+
+    device.login_paused = False
+    assert await session.request("echo", b"check") == b"check"
+    assert device.applied == [("echo", DATA), ("echo", b"check")]
+
+
 async def test_cannot_connect(
     websession: aiohttp.ClientSession, unused_tcp_port: int
 ) -> None:
@@ -359,6 +383,27 @@ async def test_cannot_connect(
         await session.connect()
 
     assert not isinstance(error.value, LoginPaused)
+
+
+async def test_closed_websession(
+    make_session: Callable[..., DeviceSession], websession: aiohttp.ClientSession
+) -> None:
+    """Test a closed HTTP session is an error of its own, not a device to wait for."""
+    session = make_session()
+    await session.connect()
+    await websession.close()
+
+    async def upload() -> AsyncIterator[bytes]:
+        yield DATA
+
+    for request in (
+        session.connect(),
+        session.request("echo", DATA),
+        session.post_plain("update", upload(), {}, TIMEOUT_S),
+    ):
+        with pytest.raises(GridyardError, match="HTTP session is closed") as error:
+            await request
+        assert not isinstance(error.value, WAIT_ERRORS)
 
 
 async def test_cookie_jar_rejected() -> None:
