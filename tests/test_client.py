@@ -21,6 +21,7 @@ from gridyard import (
     GridyardClient,
     GridyardError,
     MeterHint,
+    MeterHintReason,
     ProfileUnknown,
     ProfileValue,
     ProfileValues,
@@ -1321,6 +1322,38 @@ async def test_state_meter_hint(
     device_state["state"]["meter_hint"] = hint
 
     assert (await gridyard_client.state()).meter_hint is expected
+
+
+@pytest.mark.parametrize(
+    ("fields", "expected"),
+    [
+        ({}, None),
+        ({"meter_hint_reason": None}, None),
+        ({"meter_hint_reason": "number"}, MeterHintReason.NUMBER),
+        ({"meter_hint_reason": "reading"}, MeterHintReason.READING),
+        ({"meter_hint_reason": "silent"}, MeterHintReason.SILENT),
+        ({"meter_hint_reason": "something_new"}, MeterHintReason.UNKNOWN),
+    ],
+)
+async def test_meter_hint_reason(
+    gridyard_client: GridyardClient,
+    device: FakeDevice,
+    device_state: dict[str, Any],
+    fields: dict[str, Any],
+    expected: MeterHintReason | None,
+) -> None:
+    """Test meter_hint_reason in state and detect-state, also without a hint."""
+    device_state["state"].update(fields)
+    device.endpoints["detect-state"] = answer(
+        {"api": 1, "detect": None, "meter_hint": None, **fields}
+    )
+
+    state = await gridyard_client.state()
+    detect_state = await gridyard_client.detect_state()
+
+    assert state.meter_hint is None
+    assert state.meter_hint_reason is expected
+    assert detect_state.meter_hint_reason is expected
 
 
 async def test_state_detect_without_phase(

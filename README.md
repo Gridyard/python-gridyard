@@ -48,7 +48,7 @@ asyncio.run(main(input("Setup code: ")))
 | `set_meter_key(key)` | `meter-key` | returns once the device restarted |
 | `detect()` | `detect` | starts a meter detection on the device, at most 3 min |
 | `wait_for_detect(on_progress)` | `state` | `DetectStatus` with the result; after `FOUND` once the device restarted with the profile |
-| `detect_state()` | `detect-state` | `DetectState`: `detect` and `meter_hint` without the rest of `state` |
+| `detect_state()` | `detect-state` | `DetectState`: `detect`, `meter_hint` and `meter_hint_reason` without the rest of `state` |
 | `update(version, image, on_progress)` | `update-begin`, `POST /update` | uploads the image; returns once the device confirmed the version after its trial boot, `UpdateFellBack` after a fallback; up to 11 min |
 
 The client sets up the encrypted session (Security 2) on the first request and again
@@ -195,8 +195,13 @@ without one and from firmware that predates it.
 
 `State` carries the latest detection as `detect` (`None` before the first one since the
 start) and `meter_hint`, which is `REPLACED_SUSPECTED` when the device suspects a new
-meter. Values this library does not know become `DetectPhase.UNKNOWN`,
-`DetectResult.OTHER` and `MeterHint.UNKNOWN`.
+meter. `meter_hint_reason` says what it noticed: `NUMBER` (another meter number),
+`READING` (the meter reading jumped) or `SILENT` (no valid values for 30 min although a
+signal arrives); `None` without a reason and from firmware that predates it. `READING`
+while `meter_hint` is `None` means that the meter number is still the same: the reading
+is worth a look, but the meter is not new. Values this library does not know become
+`DetectPhase.UNKNOWN`, `DetectResult.OTHER`, `MeterHint.UNKNOWN` and
+`MeterHintReason.UNKNOWN`.
 
 Firmware releases come from the latest release in [Gridyard/firmware](https://github.com/Gridyard/firmware), with
 one manifest per variant, such as `smartmeter-8mb.json`. `fetch_release(websession, variant)` reads
