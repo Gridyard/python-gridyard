@@ -820,8 +820,8 @@ class Telegram:
 
         A quantity with the same tariff and phase counts once, as in a profile;
         a code without *F wins, since *0 can also be a past billing period. A code that
-        the device would not read, because another one before it matches too, is left
-        out: its reading would not be that of the profile.
+        the device would not read, because it takes another one that matches too, is
+        left out: its reading would not be that of the profile.
         """
         found: dict[tuple[str, int, int], tuple[ProfileValue, TelegramCode]] = {}
         for code in sorted(self.codes, key=lambda code: "*" in (code.obis or "")):
@@ -846,27 +846,31 @@ class Telegram:
         """Return the code a profile reads for value, None if there is none.
 
         Codes match as on the device: one without A-B: fits any, and only IEC 62056-21
-        compares F. The first match counts, and only if its unit fits the quantity and
-        its exponent is within ±9; DLMS also takes a value that comes without unit.
+        compares F. Of several matches the first counts, for SML the first present value
+        (without *F) before those of past billing periods. The device reads it only if
+        its unit fits the quantity and its exponent is within ±9; DLMS also takes a
+        value that comes without unit.
         """
-        for code in self.codes:
-            if value.obis is None or code.obis is None:
-                if value.obis == code.obis and value.position == code.position:
-                    return code
-            elif self._same_code(value.obis, code.obis):
-                return code if self._readable(value, code) else None
-        return None
+        if value.obis is None:
+            return next(
+                (
+                    code
+                    for code in self.codes
+                    if code.obis is None and code.position == value.position
+                ),
+                None,
+            )
+        code = self._match(value.obis, self.codes)
+        return code if code is not None and self._readable(value, code) else None
 
     def status(self, obis: str) -> int | None:
-        """Return the status word the device reads for obis: the first that fits."""
-        for code in self.codes:
-            if (
-                code.status is not None
-                and code.obis is not None
-                and self._same_code(obis, code.obis)
-            ):
-                return code.status
-        return None
+        """Return the status word the device reads for obis.
+
+        Codes match as in find(), but those without a status word do not count.
+        """
+        with_status = [code for code in self.codes if code.status is not None]
+        code = self._match(obis, with_status)
+        return None if code is None else code.status
 
     def power(self, value: ProfileValue, direction: Direction | None) -> Decimal | None:
         """Return the total power as a profile with this direction bit reads it.
@@ -880,6 +884,17 @@ class Telegram:
         if status is not None and status >> direction.bit & 1:
             return -abs(code.value)
         return code.value
+
+    def _match(self, obis: str, codes: Sequence[TelegramCode]) -> TelegramCode | None:
+        """Return the code the device takes for obis among codes."""
+        first = None
+        for code in codes:
+            if code.obis is None or not self._same_code(obis, code.obis):
+                continue
+            if self.family != "sml" or _obis_groups(code.obis)[2] == _OBIS_NONE:
+                return code
+            first = first or code
+        return first
 
     def _readable(self, value: ProfileValue, code: TelegramCode) -> bool:
         if abs(code.value.as_tuple().exponent) > _EXPONENT_MAX:
@@ -961,12 +976,13 @@ def compare_power_sign(
         return PowerSign(signed=True)
     if not fed.value:
         return PowerSign()
-    # The same status word is often at several codes; the first one counts.
+    # The same status word is often at several codes; the first one counts, a present
+    # value before those of past billing periods.
+    codes = [code.obis for code in exporting.codes if code.obis is not None]
     found = [
-        Direction(code.obis, bit)
-        for code in exporting.codes
-        if code.obis is not None
-        for bit in _turned_on(importing.status(code.obis), exporting.status(code.obis))
+        Direction(obis, bit)
+        for obis in sorted(codes, key=lambda obis: "*" in obis)
+        for bit in _turned_on(importing.status(obis), exporting.status(obis))
     ]
     clear = len({direction.bit for direction in found}) == 1
     return PowerSign(direction=found[0] if clear else None)

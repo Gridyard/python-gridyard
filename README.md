@@ -151,7 +151,9 @@ With `replaces` a profile that someone else stored in the meantime stays: `Custo
 sent. If `ProfileDefinition.reads_direction` is true, the meter sends its power without a sign and the direction as a
 bit; an edit without the total power drops that bit.
 
-`Telegram.find(value)` returns the code a value of a profile reads, `None` if the meter does not send it.
+`Telegram.find(value)` returns the code a value of a profile reads, `None` if the meter does not send it or the device
+cannot read it. If several codes match, it chooses as the device does: for SML the present value before those of past
+billing periods (`*F`), else the first one.
 
 #### Direction of the power
 

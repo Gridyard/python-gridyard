@@ -777,6 +777,49 @@ def test_compare_power_sign_several_codes() -> None:
     assert other == PowerSign()
 
 
+@pytest.mark.parametrize(
+    ("sent", "status"),
+    [
+        (["1-0:1.8.0*96", "1-0:1.8.0"], "1-0:1.8.0"),
+        (["1-0:1.8.0", "1-0:1.8.0*96"], "1-0:1.8.0"),
+        (["1-0:1.8.0*96"], "1-0:1.8.0*96"),
+    ],
+    ids=["past-first", "past-last", "past-only"],
+)
+def test_compare_power_sign_past_period(sent: list[str], status: str) -> None:
+    """Test the present value and its status word decide, not a past billing period.
+
+    That one keeps the status word it was stored with, and its power has no meaning.
+    """
+
+    def period(present: int, power: str) -> Telegram:
+        def code(obis: str, unit: str, value: str) -> TelegramCode:
+            past = "*" in obis and len(sent) > 1
+            return TelegramCode(
+                obis,
+                None,
+                unit,
+                Decimal(-7 if past else value),
+                0x904 if past else present,
+            )
+
+        return telegram(
+            codes=tuple(
+                code(obis.replace("1.8.0", name), unit, value)
+                for obis in sent
+                for name, unit, value in (("1.8.0", "Wh", "9"), ("16.7.0", "W", power))
+            )
+        )
+
+    drawing, feeding = period(0x104, "300"), period(0x904, "200")
+
+    sign = compare_power_sign(POWER, drawing, feeding)
+
+    assert sign == PowerSign(direction=Direction(status, 11))
+    assert feeding.power(POWER, sign.direction) == Decimal(-200)
+    assert drawing.power(POWER, sign.direction) == Decimal(300)
+
+
 def test_power_with_direction() -> None:
     """Test the power gets its sign as on the device."""
     assert sample(0x904).power(POWER, BIT_11) == Decimal(-1234)
@@ -952,14 +995,69 @@ def test_find_without_unit(family: str, *, found: bool) -> None:
     )
 
 
+# Codes the meter sends, family, and the one the device reads for 1-0:1.8.0.
+PERIODS = {
+    "past-first": (["1-0:1.8.0*96", "1-0:1.8.0"], "sml", "1-0:1.8.0"),
+    "past-last": (["1-0:1.8.0", "1-0:1.8.0*96"], "sml", "1-0:1.8.0"),
+    "past-only": (["1-0:1.8.0*96"], "sml", "1-0:1.8.0*96"),
+    "two-past": (["1-0:1.8.0*96", "1-0:1.8.0*97"], "sml", "1-0:1.8.0*96"),
+    "present-as-255": (["1-0:1.8.0*96", "1-0:1.8.0*255"], "sml", "1-0:1.8.0*255"),
+    "dlms-past-first": (["1-0:1.8.0*96", "1-0:1.8.0"], "dlms", "1-0:1.8.0*96"),
+    "iec-past-first": (["1-0:1.8.0*96", "1-0:1.8.0"], "iec62056-21", "1-0:1.8.0"),
+    "iec-past-only": (["1-0:1.8.0*96"], "iec62056-21", None),
+}
+
+
+@pytest.mark.parametrize("case", PERIODS.values(), ids=PERIODS.keys())
+def test_find_past_period(case: tuple[list[str], str, str | None]) -> None:
+    """Test SML takes the present value before those of past billing periods.
+
+    DLMS takes the first one, and IEC 62056-21 compares F.
+    """
+    sent, family, read = case
+    codes = tuple(
+        TelegramCode(code, None, "Wh", Decimal(n), n) for n, code in enumerate(sent, 1)
+    )
+    source = telegram(codes=codes, family=family)
+    value = ProfileValue("energy_import", 0, 0, required=True, obis="1-0:1.8.0")
+    expected = next((code for code in codes if code.obis == read), None)
+
+    assert source.find(value) == expected
+    assert source.status("1-0:1.8.0") == (expected and expected.status)
+
+
+def test_find_past_period_with_other_unit() -> None:
+    """Test the present value counts also if the device cannot read it."""
+    codes = (
+        TelegramCode("1-0:1.8.0*96", None, "Wh", Decimal(1)),
+        TelegramCode("1-0:1.8.0", None, "varh", Decimal(2)),
+    )
+    value = ProfileValue("energy_import", 0, 0, required=True, obis="1-0:1.8.0")
+
+    assert telegram(codes=codes).find(value) is None
+
+
+def test_status_past_period() -> None:
+    """Test a status word only at the past billing period still counts."""
+    source = telegram(
+        codes=(
+            TelegramCode("1-0:1.8.0", None, "Wh", Decimal(2)),
+            TelegramCode("1-0:1.8.0*96", None, "Wh", Decimal(1), 0x904),
+        )
+    )
+
+    assert source.status("1-0:1.8.0") == 0x904
+
+
 @pytest.mark.parametrize(
     ("family", "obis"),
-    [("sml", []), ("dlms", []), ("iec62056-21", ["1-0:1.8.0"])],
+    [("sml", ["1-0:1.8.0"]), ("dlms", []), ("iec62056-21", ["1-0:1.8.0"])],
 )
 def test_suggestions_as_read(family: str, obis: list[str]) -> None:
     """Test no value is suggested with a reading that the device would not take.
 
-    SML and DLMS ignore F, so the past billing period hides the present value.
+    DLMS takes the first code whatever its F, so there the past billing period hides the
+    present value.
     """
     source = telegram("1-0:1.8.0*1", "1-0:1.8.0", family=family)
 
