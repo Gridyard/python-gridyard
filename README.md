@@ -176,8 +176,8 @@ if sign.direction is not None:
 
 - `sign.signed`: the meter sends the minus itself, there is nothing to set.
 - `sign.direction` is `None` without a clear bit. It has to be the only one that is set while feeding in and not while
-  drawing. Meters by the FNN specification for basic meters (lowest byte of the status word `04`) also have bits per
-  phase; there only bit 11 counts, the total.
+  drawing, and one that the device reads as the direction. That depends on the version of the status word: if its lowest
+  byte is `04`, only bit 11 counts, the total next to bits per phase; otherwise only bits 0 to 7 do.
 - `Telegram.from_detection`: the telegram of a detection stays the same until the next one. Store the profile first,
   then compare: from then on each telegram is new.
 

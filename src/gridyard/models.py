@@ -647,6 +647,14 @@ _PROPOSED = ("family", "serial", "request", "encrypted")
 # the meter number.
 _MEASURED_MAX = 92
 _NOT_MEASURED = 42
+# The status word of an SML meter comes in two versions. In the new one, by the FNN
+# specification for basic meters (chapter 5.1.6), the lowest byte is always 04. Bit 11
+# is the direction of the total there and 12 to 14 are those of L1 to L3: feeding in
+# often changes several bits, or only one of a line. In the old one only the bits of the
+# lowest byte can be the direction.
+_NEW_STATUS = 0x04
+_NEW_STATUS_TOTAL = 11
+_OLD_STATUS_BITS = 8
 
 
 def proposal_name_valid(name: str) -> bool:
@@ -763,11 +771,23 @@ class Direction:
     """Bit of a status word that says in which direction the power flows.
 
     Some SML meters send their power without a sign. The device makes the total power
-    negative while the bit is set in the status word of the code status.
+    negative while the bit is set in the status word of the code status. Bits 0 to 7
+    belong to the old version of the status word, the others to the new one, whose
+    lowest byte is 04. In the new version the device reads bit 11 instead of a bit of
+    the old one; in the old version a bit of the new one does not count.
     """
 
     status: str
     bit: int
+
+    def feeds_in(self, status: int) -> bool:
+        """Return if this status word says for the device that power is fed in."""
+        bit = self.bit
+        if _is_new_status(status):
+            bit = _NEW_STATUS_TOTAL if bit < _OLD_STATUS_BITS else bit
+        elif bit >= _OLD_STATUS_BITS:
+            return False
+        return bool(status >> bit & 1)
 
     def to_json(self) -> dict[str, Any]:
         """Return the bit for the definition of a custom profile."""
@@ -881,8 +901,8 @@ class Telegram:
         if code is None:
             return None
         status = None if direction is None else self.status(direction.status)
-        if status is not None and status >> direction.bit & 1:
-            return -abs(code.value)
+        if status is not None and code.value > 0 and direction.feeds_in(status):
+            return -code.value
         return code.value
 
     def _match(self, obis: str, codes: Sequence[TelegramCode]) -> TelegramCode | None:
@@ -931,13 +951,6 @@ class Telegram:
         return definition
 
 
-# Meters by the FNN specification for basic meters (chapter 5.1.6) have 04 in the lowest
-# byte of the status word. Bit 11 is the direction of the total there and 12 to 14 are
-# those of L1 to L3: feeding in often changes several bits, or only one of a line.
-_FNN_MARK = 0x04
-_FNN_TOTAL = 1 << 11
-
-
 @dataclass(frozen=True, slots=True)
 class PowerSign:
     """What two telegrams tell about the sign of the total power.
@@ -950,14 +963,19 @@ class PowerSign:
     direction: Direction | None = None
 
 
+def _is_new_status(status: int) -> bool:
+    return status & 0xFF == _NEW_STATUS
+
+
 def _turned_on(before: int | None, after: int | None) -> list[int]:
-    """Return the bits that are set only in after, for an FNN meter only the total."""
+    """Return the bits set only in after that the device reads as the direction."""
     if before is None or after is None:
         return []
-    bits = after & ~before
-    if before & 0xFF == after & 0xFF == _FNN_MARK:
-        bits &= _FNN_TOTAL
-    return [bit for bit in range(bits.bit_length()) if bits >> bit & 1]
+    is_new = _is_new_status(after)
+    if _is_new_status(before) != is_new:
+        return []
+    bits = (_NEW_STATUS_TOTAL,) if is_new else range(_OLD_STATUS_BITS)
+    return [bit for bit in bits if after >> bit & 1 and not before >> bit & 1]
 
 
 def compare_power_sign(
@@ -965,9 +983,10 @@ def compare_power_sign(
 ) -> PowerSign:
     """Compare a telegram from while the household draws power with one from feeding in.
 
-    value is that of the total power in the profile. A bit counts only if it is the only
-    one that is set while feeding in and not while drawing; a wrong one would turn the
-    sign at the wrong time. At 0 W while feeding in there is none.
+    value is that of the total power in the profile. A bit counts only if the device
+    reads it as the direction (see Direction) and it is the only one that is set while
+    feeding in and not while drawing; a wrong one would turn the sign at the wrong time.
+    At 0 W while feeding in there is none.
     """
     bought, fed = importing.find(value), exporting.find(value)
     if bought is None or fed is None:

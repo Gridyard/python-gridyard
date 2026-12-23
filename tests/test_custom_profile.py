@@ -734,14 +734,18 @@ def sample(status: int | None, power: str = "1234") -> Telegram:
     ("importing", "exporting", "bit"),
     [
         (0x10104, 0x10904, 11),
-        (0x8000000000000000, 0x8000000000000800, 11),
-        (0, 0x8000000000000000, 63),
+        (0x8000000000000004, 0x8000000000000804, 11),
         (0x1C0104, 0x1C7904, 11),
         (0x4, 0x904, 11),
         (0x1C0104, 0x1C1104, None),
-        (0x10100, 0x10904, None),
-        (0x1, 0x61, None),
+        (0x4, 0x8000000000000004, None),
+        (0x182, 0x1A2, 5),
         (0x80, 0x20, 5),
+        (0x1, 0x61, None),
+        (0x182, 0x982, None),
+        (0x182, 0x9A2, 5),
+        (0x80, 0x904, None),
+        (0x104, 0x9A2, None),
         (0x10104, 0x10104, None),
         (0x10904, 0x10104, None),
         (None, None, None),
@@ -751,13 +755,17 @@ def sample(status: int | None, power: str = "1234") -> Telegram:
     ids=[
         "holley",
         "64-bit",
-        "highest-bit",
-        "fnn-all-lines",
-        "fnn-from-standstill",
-        "fnn-one-line",
-        "fnn-mark-only-exporting",
-        "two-bits",
-        "one-on-one-off",
+        "new-all-lines",
+        "new-from-standstill",
+        "new-one-line",
+        "new-other-bit",
+        "old",
+        "old-one-on-one-off",
+        "old-two-bits",
+        "old-bit-of-new",
+        "old-with-bit-of-new",
+        "old-then-new",
+        "new-then-old",
         "same",
         "mixed-up",
         "no-status",
@@ -863,9 +871,65 @@ def test_power_with_direction() -> None:
     assert sample(0x904, "-5").power(POWER, BIT_11) == Decimal(-5)
     assert str(sample(0x904, "0").power(POWER, BIT_11)) == "0"
     assert telegram().power(POWER, BIT_11) is None
+    # The smallest number of the device keeps its value.
+    smallest = str(-(2**63))
+    assert sample(0x804, smallest).power(POWER, BIT_11) == Decimal(smallest)
+    other = Direction("1-0:2.8.0", 11)
+    assert sample(0x904).power(POWER, other) == Decimal(1234)
     # The first code with a status word counts, also behind one without.
     assert sample(0x904).status("1.8.0") == 0x904
     assert sample(0x904).status("1-0:2.8.0") is None
+
+
+@pytest.mark.parametrize(
+    ("bit", "status", "power"),
+    [
+        (5, 0x1A2, -1234),
+        (5, 0x182, 1234),
+        (5, 0x1C0904, -1234),
+        (5, 0x1C0104, 1234),
+        (5, 0x1C0124, -1234),
+        (11, 0x1C7904, -1234),
+        (11, 0x1C0104, 1234),
+        (11, 0x982, 1234),
+        (12, 0x10904, 1234),
+        (11, 0x8000000000000804, -1234),
+        (63, 0x8000000000000804, -1234),
+        (64, 0x8000000000000804, 1234),
+    ],
+)
+def test_direction_follows_status_version(bit: int, status: int, power: int) -> None:
+    """Test the bit counts by the version of the status word, as on the device.
+
+    In the new version the device reads bit 11 instead of a bit of the old one; in the
+    old version a bit from 8 on means something else.
+    """
+    read = sample(status).power(POWER, Direction("1-0:1.8.0", bit))
+
+    assert read == Decimal(power)
+
+
+@pytest.mark.parametrize(
+    ("status", "bits"),
+    [(0x1C7904, {11}), (0x1C0104, set()), (0xFFFF01A2, {1, 5, 7})],
+    ids=["new", "new-importing", "old"],
+)
+def test_suggested_bits(status: int, bits: set[int]) -> None:
+    """Test a comparison suggests only bits that make the power negative."""
+    before = status & 0xFF if status & 0xFF == 0x4 else 0
+    suggested = set()
+    for bit in range(64):
+        sign = compare_power_sign(
+            POWER, sample(before), sample(before | status & 1 << bit)
+        )
+        if sign.direction is not None:
+            suggested.add(sign.direction.bit)
+
+    assert suggested == bits
+    for bit in bits:
+        direction = Direction("1-0:1.8.0", bit)
+        assert sample(status).power(POWER, direction) == Decimal(-1234)
+        assert sample(before).power(POWER, direction) == Decimal(1234)
 
 
 def proposed_telegram() -> Telegram:
