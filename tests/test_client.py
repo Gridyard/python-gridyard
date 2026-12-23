@@ -12,6 +12,8 @@ from aiohttp.test_utils import TestServer
 from gridyard import (
     ApiUnsupported,
     AuthFailed,
+    CheckCause,
+    CheckResult,
     ConfigConflict,
     DetectPhase,
     DetectResult,
@@ -29,6 +31,7 @@ from gridyard import (
     Record,
     Rollback,
     RollbackReason,
+    SelfCheck,
     SessionLost,
     StorageFailed,
     UpdateFailed,
@@ -1354,6 +1357,110 @@ async def test_meter_hint_reason(
     assert state.meter_hint is None
     assert state.meter_hint_reason is expected
     assert detect_state.meter_hint_reason is expected
+
+
+CHECK = {
+    "result": "mismatch",
+    "tests": {
+        "import": "mismatch",
+        "export": "open",
+        "phases": "not_checkable",
+        "phase_power": "ok",
+        "limits": "ok",
+        "counter": "ok",
+        "complete": "ok",
+    },
+    "cause": "scale",
+    "factor": 10,
+    "direction_bit": None,
+}
+
+
+async def test_state_check(
+    gridyard_client: GridyardClient, device_state: dict[str, Any]
+) -> None:
+    """Test the self-check in state, with every field."""
+    device_state["state"]["check"] = CHECK
+
+    check = (await gridyard_client.state()).check
+
+    assert check == SelfCheck(
+        result=CheckResult.MISMATCH,
+        tests={
+            "import": CheckResult.MISMATCH,
+            "export": CheckResult.OPEN,
+            "phases": CheckResult.NOT_CHECKABLE,
+            "phase_power": CheckResult.OK,
+            "limits": CheckResult.OK,
+            "counter": CheckResult.OK,
+            "complete": CheckResult.OK,
+        },
+        cause=CheckCause.SCALE,
+        factor=10.0,
+        direction_bit=None,
+    )
+
+
+@pytest.mark.parametrize(
+    ("fields", "expected"),
+    [
+        ({"cause": "scale", "factor": 0.000001}, (CheckCause.SCALE, 0.000001, None)),
+        ({"cause": "sign", "direction_bit": 0}, (CheckCause.SIGN, None, 0)),
+        ({"cause": "swapped"}, (CheckCause.SWAPPED, None, None)),
+        ({"cause": "unknown"}, (CheckCause.UNKNOWN, None, None)),
+        ({"cause": "something_new"}, (CheckCause.UNKNOWN, None, None)),
+        ({}, (None, None, None)),
+    ],
+)
+async def test_state_check_cause(
+    gridyard_client: GridyardClient,
+    device_state: dict[str, Any],
+    fields: dict[str, Any],
+    expected: tuple[CheckCause | None, float | None, int | None],
+) -> None:
+    """Test the causes, also an unknown one and missing optional fields."""
+    device_state["state"]["check"] = {"result": "mismatch", **fields}
+
+    check = (await gridyard_client.state()).check
+
+    assert check is not None
+    assert (check.cause, check.factor, check.direction_bit) == expected
+    assert check.tests == {}
+
+
+@pytest.mark.parametrize("fields", [{}, {"check": None}])
+async def test_state_without_check(
+    gridyard_client: GridyardClient,
+    device_state: dict[str, Any],
+    fields: dict[str, Any],
+) -> None:
+    """Test older firmware, and a device that reads no meter."""
+    device_state["state"].update(fields)
+
+    assert (await gridyard_client.state()).check is None
+
+
+async def test_state_check_unknown_result(
+    gridyard_client: GridyardClient, device_state: dict[str, Any]
+) -> None:
+    """Test a result this library does not know, in total and in a test."""
+    device_state["state"]["check"] = {"result": "new", "tests": {"new_test": "new"}}
+
+    check = (await gridyard_client.state()).check
+
+    assert check is not None
+    assert check.result is CheckResult.UNKNOWN
+    assert check.tests == {"new_test": CheckResult.UNKNOWN}
+
+
+async def test_state_check_without_result(
+    gridyard_client: GridyardClient, device_state: dict[str, Any]
+) -> None:
+    """Test a self-check without its required result is an error."""
+    device_state["state"]["check"] = {"tests": {}}
+
+    with pytest.raises(GridyardError, match="unexpected response"):
+        await gridyard_client.state()
 
 
 async def test_state_detect_without_phase(

@@ -203,6 +203,14 @@ is worth a look, but the meter is not new. Values this library does not know bec
 `DetectPhase.UNKNOWN`, `DetectResult.OTHER`, `MeterHint.UNKNOWN` and
 `MeterHintReason.UNKNOWN`.
 
+`State.check` is the self-check of the device: whether power, meter readings and phases
+fit together. `result` is `OPEN`, `OK`, `MISMATCH` or `NOT_CHECKABLE`, `tests` has the
+result of each test. For `MISMATCH`, `cause` is `SCALE` (`factor` 10: the power is ten
+times too high for the reading), `SIGN` (`direction_bit` is the suggested bit, if the
+device found one), `SWAPPED` or `UNKNOWN`. A stored `MISMATCH` is `OPEN` for a while
+after a restart of the device. `check` is `None` while the device reads no meter and
+from firmware that predates it.
+
 Firmware releases come from the latest release in [Gridyard/firmware](https://github.com/Gridyard/firmware), with
 one manifest per variant, such as `smartmeter-8mb.json`. `fetch_release(websession, variant)` reads
 `releases/latest/download/<variant>.json` (`MANIFEST_URL`; another address takes `{variant}` the same way). A

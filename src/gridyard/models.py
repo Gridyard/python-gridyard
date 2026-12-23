@@ -117,6 +117,43 @@ class MeterHintReason(StrEnum):
         return cls.UNKNOWN
 
 
+class CheckResult(StrEnum):
+    """Result of the self-check; UNKNOWN stands for one unknown to this library.
+
+    OPEN: no result yet, also for a while after a restart of the device.
+    NOT_CHECKABLE: the meter does not send the values the check needs.
+    """
+
+    OPEN = "open"
+    OK = "ok"
+    MISMATCH = "mismatch"
+    NOT_CHECKABLE = "not_checkable"
+    UNKNOWN = "unknown"
+
+    @classmethod
+    def _missing_(cls, _value: object) -> CheckResult:
+        return cls.UNKNOWN
+
+
+class CheckCause(StrEnum):
+    """Why the values do not fit together.
+
+    SCALE: the power is wrong by a power of ten, see SelfCheck.factor. SIGN: the sign
+    of the power is missing or wrong. SWAPPED: the readings for import and export are
+    swapped. UNKNOWN is a cause of the device, and stands for one this library does
+    not know.
+    """
+
+    SCALE = "scale"
+    SIGN = "sign"
+    SWAPPED = "swapped"
+    UNKNOWN = "unknown"
+
+    @classmethod
+    def _missing_(cls, _value: object) -> CheckCause:
+        return cls.UNKNOWN
+
+
 class RollbackReason(StrEnum):
     """Why the device discarded a trial boot; UNKNOWN stands for a reason unknown here.
 
@@ -153,6 +190,40 @@ class Rollback:
         return cls(
             version=data["version"],
             reason=None if reason is None else RollbackReason(reason),
+        )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class SelfCheck:
+    """Whether the values of the meter fit together, as the device checks itself.
+
+    tests has the result of each test by its name, such as import: the power against
+    the growth of the meter reading. cause is None unless the result is MISMATCH.
+    factor comes with SCALE: the power is that many times what fits the reading, 10
+    is ten times too high. direction_bit comes with SIGN, if the device found the bit
+    of the status word that tells the direction, as in Direction.
+    """
+
+    result: CheckResult
+    tests: dict[str, CheckResult]
+    cause: CheckCause | None
+    factor: float | None
+    direction_bit: int | None
+
+    @classmethod
+    def from_json(cls, data: dict[str, Any]) -> SelfCheck:
+        """Parse the check field of state."""
+        cause = data.get("cause")
+        factor = data.get("factor")
+        return cls(
+            result=CheckResult(data["result"]),
+            tests={
+                name: CheckResult(result)
+                for name, result in (data.get("tests") or {}).items()
+            },
+            cause=None if cause is None else CheckCause(cause),
+            factor=None if factor is None else float(factor),
+            direction_bit=data.get("direction_bit"),
         )
 
 
@@ -203,6 +274,12 @@ def _meter_hint_reason_from_json(data: dict[str, Any]) -> MeterHintReason | None
     """Parse the meter_hint_reason field; null and firmware without it give None."""
     reason = data.get("meter_hint_reason")
     return None if reason is None else MeterHintReason(reason)
+
+
+def _check_from_json(data: dict[str, Any]) -> SelfCheck | None:
+    """Parse the check field; null and firmware without it give None."""
+    check = data.get("check")
+    return None if check is None else SelfCheck.from_json(check)
 
 
 def _rollback_from_json(data: dict[str, Any]) -> Rollback | None:
@@ -1049,6 +1126,7 @@ class State:
     meter_hint: MeterHint | None
     rollback: Rollback | None = None
     meter_hint_reason: MeterHintReason | None = None
+    check: SelfCheck | None = None
 
     @classmethod
     def from_json(cls, data: dict[str, Any]) -> State:
@@ -1060,7 +1138,8 @@ class State:
         variants sends no variant; firmware that predates meter detection sends
         neither detect nor meter_hint. rollback is the trial boot the device
         discarded, None without one and from firmware that predates it, like
-        meter_hint_reason.
+        meter_hint_reason and check. check is also None while the device reads no
+        meter, such as without a profile.
         """
         live = data["record"]
         records = live["records"] if live is not None else []
@@ -1082,6 +1161,7 @@ class State:
             meter_hint=_meter_hint_from_json(state),
             rollback=_rollback_from_json(state),
             meter_hint_reason=_meter_hint_reason_from_json(state),
+            check=_check_from_json(state),
         )
 
 
