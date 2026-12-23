@@ -521,6 +521,26 @@ def custom_model_valid(model: str) -> bool:
     )
 
 
+# A meter number (DIN 43863-5: medium, three letters, ten digits) or a serial number.
+_METER_NUMBER = re.compile(
+    r"\d\s?[A-Za-z]{3}\s?(?:\d\s?){10}|(?:\d[\s.-]?){8}", re.ASCII
+)
+# Fields of a definition in a proposal. The name is missing: the user chose it freely.
+_PROPOSED = ("family", "serial", "request", "encrypted")
+# Groups C with a measured value, as the device tells them apart; the others can carry
+# the meter number.
+_MEASURED_MAX = 92
+_NOT_MEASURED = 42
+
+
+def proposal_name_valid(name: str) -> bool:
+    """Return if name can be the manufacturer or model of a proposed meter.
+
+    As for a custom profile, and without anything that looks like a meter number.
+    """
+    return custom_model_valid(name) and _METER_NUMBER.search(name) is None
+
+
 def _obis_groups(obis: str) -> tuple[tuple[str, ...] | None, tuple[int, ...], int]:
     """Return A and B (None if missing), C to E, and F (255 if missing)."""
     medium, _, rest = obis.rpartition(":")
@@ -560,13 +580,14 @@ class TelegramCode:
 
     unit is that of the contract, the text of the meter for one unknown to the
     device, and None without one. position stands for a meter that sends no codes;
-    then obis and unit are None.
+    then obis and unit are None. status is the status word of an SML meter.
     """
 
     obis: str | None
     position: int | None
     unit: str | None
     value: Decimal
+    status: int | None = None
 
     @classmethod
     def from_json(cls, data: dict[str, Any]) -> TelegramCode:
@@ -576,7 +597,26 @@ class TelegramCode:
             position=data.get("position"),
             unit=data.get("unit"),
             value=Decimal(data["m"]).scaleb(data["e"]),
+            status=int(data["status"], 16) if "status" in data else None,
         )
+
+    @property
+    def measured(self) -> bool:
+        """Return if the code stands for a measured value, not for a meter number."""
+        if self.obis is None:
+            return True
+        group_c = _obis_groups(self.obis)[1][0]
+        return 1 <= group_c <= _MEASURED_MAX and group_c != _NOT_MEASURED
+
+    def to_proposal(self) -> dict[str, Any]:
+        """Return the code for a proposal: no reading and no status word."""
+        fields = {
+            "obis": self.obis,
+            "position": self.position,
+            "unit": self.unit,
+            "e": self.value.as_tuple().exponent or None,
+        }
+        return {name: field for name, field in fields.items() if field is not None}
 
     @property
     def suggestion(self) -> ProfileValue | None:
@@ -602,6 +642,22 @@ class TelegramCode:
         return ProfileValue(quantity, tariff, phase, required=False, obis=self.obis)
 
 
+@dataclass(frozen=True, slots=True)
+class Direction:
+    """Bit of a status word that says in which direction the power flows.
+
+    Some SML meters send their power without a sign. The device makes the total power
+    negative while the bit is set in the status word of the code status.
+    """
+
+    status: str
+    bit: int
+
+    def to_json(self) -> dict[str, Any]:
+        """Return the bit for the definition of a custom profile."""
+        return {"status": self.status, "bit": self.bit}
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Telegram:
     """Latest telegram of the meter with all its codes, the base of a custom profile.
@@ -609,7 +665,7 @@ class Telegram:
     serial and request say how the telegram arrived, as in a definition. locked: the
     telegram is encrypted and the meter key is missing or wrong, so there are no
     codes. truncated: the meter may send more codes than the device reads. age_ms: how
-    long ago it arrived; one of a detection stays until the next.
+    long ago it arrived; one of a detection (from_detection) stays until the next.
     """
 
     age_ms: int
@@ -619,6 +675,7 @@ class Telegram:
     encrypted: bool
     truncated: bool
     codes: tuple[TelegramCode, ...]
+    from_detection: bool = False
 
     @classmethod
     def from_json(
@@ -633,6 +690,7 @@ class Telegram:
             encrypted=data.get("encrypted", False),
             truncated=data.get("truncated", False),
             codes=codes,
+            from_detection=data["source"] == "detect",
         )
 
     @property
@@ -683,6 +741,30 @@ class Telegram:
                 return code if self._readable(value, code) else None
         return None
 
+    def status(self, obis: str) -> int | None:
+        """Return the status word the device reads for obis: the first that fits."""
+        for code in self.codes:
+            if (
+                code.status is not None
+                and code.obis is not None
+                and self._same_code(obis, code.obis)
+            ):
+                return code.status
+        return None
+
+    def power(self, value: ProfileValue, direction: Direction | None) -> Decimal | None:
+        """Return the total power as a profile with this direction bit reads it.
+
+        value is that of the total power in the profile. None if the telegram lacks it.
+        """
+        code = self.find(value)
+        if code is None:
+            return None
+        status = None if direction is None else self.status(direction.status)
+        if status is not None and status >> direction.bit & 1:
+            return -abs(code.value)
+        return code.value
+
     def _readable(self, value: ProfileValue, code: TelegramCode) -> bool:
         if abs(code.value.as_tuple().exponent) > _EXPONENT_MAX:
             return False
@@ -718,8 +800,66 @@ class Telegram:
         return definition
 
 
+# Meters by the FNN specification for basic meters (chapter 5.1.6) have 04 in the lowest
+# byte of the status word. Bit 11 is the direction of the total there and 12 to 14 are
+# those of L1 to L3: feeding in often changes several bits, or only one of a line.
+_FNN_MARK = 0x04
+_FNN_TOTAL = 1 << 11
+
+
+@dataclass(frozen=True, slots=True)
+class PowerSign:
+    """What two telegrams tell about the sign of the total power.
+
+    signed: the meter sends the minus itself, there is nothing to set. direction: the
+    bit for ProfileDefinition.edit(), None without a clear one.
+    """
+
+    signed: bool = False
+    direction: Direction | None = None
+
+
+def _turned_on(before: int | None, after: int | None) -> list[int]:
+    """Return the bits that are set only in after, for an FNN meter only the total."""
+    if before is None or after is None:
+        return []
+    bits = after & ~before
+    if before & 0xFF == after & 0xFF == _FNN_MARK:
+        bits &= _FNN_TOTAL
+    return [bit for bit in range(bits.bit_length()) if bits >> bit & 1]
+
+
+def compare_power_sign(
+    value: ProfileValue, importing: Telegram, exporting: Telegram
+) -> PowerSign:
+    """Compare a telegram from while the household draws power with one from feeding in.
+
+    value is that of the total power in the profile. A bit counts only if it is the only
+    one that is set while feeding in and not while drawing; a wrong one would turn the
+    sign at the wrong time. At 0 W while feeding in there is none.
+    """
+    bought, fed = importing.find(value), exporting.find(value)
+    if bought is None or fed is None:
+        return PowerSign()
+    if bought.value < 0 or fed.value < 0:
+        return PowerSign(signed=True)
+    if not fed.value:
+        return PowerSign()
+    # The same status word is often at several codes; the first one counts.
+    found = [
+        Direction(code.obis, bit)
+        for code in exporting.codes
+        if code.obis is not None
+        for bit in _turned_on(importing.status(code.obis), exporting.status(code.obis))
+    ]
+    clear = len({direction.bit for direction in found}) == 1
+    return PowerSign(direction=found[0] if clear else None)
+
+
 # Fields of a profile-values page that do not belong to the definition.
 _PAGE_FIELDS = frozenset({"api", "profile", "total", "offset", "values"})
+# Version of the format of a proposal.
+_PROPOSAL_SCHEMA = 1
 # The value whose sign quirks.direction sets.
 _DIRECTED = ("power", 0, 0)
 
@@ -763,22 +903,77 @@ class ProfileDefinition:
         """
         return "direction" in self.reading.get("quirks", {})
 
-    def edit(self, model: str, values: Sequence[ProfileValue]) -> dict[str, Any]:
+    @property
+    def total_power(self) -> ProfileValue | None:
+        """Return the value of the total power, the only one with a direction bit."""
+        for value in self.values:
+            if (value.quantity, value.tariff, value.phase) == _DIRECTED:
+                return value
+        return None
+
+    def edit(
+        self,
+        model: str,
+        values: Sequence[ProfileValue],
+        *,
+        direction: Direction | None = None,
+    ) -> dict[str, Any]:
         """Return the definition with this name and these values.
 
         Everything else stays, also which values are required. Values can come from
-        this profile and from Telegram.suggestions. The direction bit goes with the
-        total power, since the device takes it only for that.
+        this profile and from Telegram.suggestions. direction replaces the direction
+        bit, None keeps it. It goes with the total power, since the device takes it
+        only for that.
         """
         reading = dict(self.reading)
         keys = {(value.quantity, value.tariff, value.phase) for value in values}
-        if "quirks" in reading and _DIRECTED not in keys:
-            quirks = {
-                k: v for k, v in reading.pop("quirks").items() if k != "direction"
-            }
-            if quirks:
-                reading["quirks"] = quirks
+        quirks = dict(reading.pop("quirks", {}))
+        if _DIRECTED not in keys:
+            quirks.pop("direction", None)
+        elif direction is not None:
+            quirks["direction"] = direction.to_json()
+        if quirks:
+            reading["quirks"] = quirks
         return {**reading, "model": model, "values": _values_json(values, self.values)}
+
+    def missing(self, telegram: Telegram | None) -> list[str]:
+        """Return the codes the profile reads and telegram lacks, as OBIS or #position.
+
+        A proposal needs all of them, also the one with the direction bit.
+        """
+        lacking = [
+            value.obis or f"#{value.position}"
+            for value in self.values
+            if telegram is None or telegram.find(value) is None
+        ]
+        direction = self.reading.get("quirks", {}).get("direction")
+        if direction is not None and (
+            telegram is None or telegram.status(direction["status"]) is None
+        ):
+            lacking.append(direction["status"])
+        return list(dict.fromkeys(lacking))
+
+    def proposal(
+        self, manufacturer: str, model: str, telegram: Telegram
+    ) -> dict[str, Any]:
+        """Return the profile as a proposal for the catalog of the firmware.
+
+        It has how the meter is read and which codes it sends, but no reading, no meter
+        number, no device and not the name the user gave the profile. manufacturer and
+        model are those on the type plate; check them with proposal_name_valid().
+        """
+        definition = {k: self.reading[k] for k in _PROPOSED if k in self.reading}
+        direction = self.reading.get("quirks", {}).get("direction")
+        if direction is not None:
+            definition["quirks"] = {"direction": direction}
+        definition["values"] = [value.to_json() for value in self.values]
+        return {
+            "schema": _PROPOSAL_SCHEMA,
+            "manufacturer": " ".join(manufacturer.split()),
+            "model": " ".join(model.split()),
+            "definition": definition,
+            "codes": [code.to_proposal() for code in telegram.codes if code.measured],
+        }
 
 
 @dataclass(frozen=True, slots=True)

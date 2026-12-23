@@ -34,8 +34,10 @@ from .models import (
     DetectState,
     DetectStatus,
     DeviceInfo,
+    Direction,
     FirmwareRelease,
     MeterHint,
+    PowerSign,
     Profile,
     ProfileDefinition,
     ProfileValue,
@@ -48,7 +50,9 @@ from .models import (
     Telegram,
     TelegramCode,
     Value,
+    compare_power_sign,
     custom_model_valid,
+    proposal_name_valid,
 )
 from .session import DeviceSession, local_password_valid
 
@@ -73,6 +77,7 @@ __all__ = [
     "DeviceError",
     "DeviceInfo",
     "DeviceSession",
+    "Direction",
     "FirmwareRelease",
     "FirmwareTooOld",
     "GridyardClient",
@@ -81,6 +86,7 @@ __all__ = [
     "LocalPasswordRequired",
     "LoginPaused",
     "MeterHint",
+    "PowerSign",
     "Profile",
     "ProfileDefinition",
     "ProfileUnknown",
@@ -100,8 +106,10 @@ __all__ = [
     "UpdateFellBack",
     "UpdateRejected",
     "Value",
+    "compare_power_sign",
     "custom_model_valid",
     "fetch_image",
     "fetch_release",
     "local_password_valid",
+    "proposal_name_valid",
 ]
