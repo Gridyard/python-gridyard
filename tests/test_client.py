@@ -1346,6 +1346,7 @@ async def test_meter_hint_reason(
     expected: MeterHintReason | None,
 ) -> None:
     """Test meter_hint_reason in state and detect-state, also without a hint."""
+    del device_state["state"]["meter_hint_reason"]
     device_state["state"].update(fields)
     device.endpoints["detect-state"] = answer(
         {"api": 1, "detect": None, "meter_hint": None, **fields}
@@ -1357,6 +1358,18 @@ async def test_meter_hint_reason(
     assert state.meter_hint is None
     assert state.meter_hint_reason is expected
     assert detect_state.meter_hint_reason is expected
+
+
+@pytest.mark.usefixtures("device_state")
+async def test_state_check_of_the_contract(gridyard_client: GridyardClient) -> None:
+    """Test the example of the contract: the values of the meter fit together."""
+    state = await gridyard_client.state()
+
+    assert state.meter_hint_reason is None
+    assert state.check is not None
+    assert state.check.result is CheckResult.OK
+    assert state.check.tests["phase_power"] is CheckResult.NOT_CHECKABLE
+    assert state.check.cause is None
 
 
 CHECK = {
@@ -1435,6 +1448,7 @@ async def test_state_without_check(
     fields: dict[str, Any],
 ) -> None:
     """Test older firmware, and a device that reads no meter."""
+    del device_state["state"]["check"]
     device_state["state"].update(fields)
 
     assert (await gridyard_client.state()).check is None
