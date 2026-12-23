@@ -951,7 +951,7 @@ def test_proposal() -> None:
     reading = {
         **READING,
         "quirks": {**READING["quirks"], "newer": "4711"},
-        "model": "Keller Lorenz",
+        "model": "Basement tenant",
         "newer": 1,
     }
 
