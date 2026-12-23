@@ -523,10 +523,14 @@ def _combine(added: list[Value | None], subtracted: list[Value | None]) -> Value
 
 @dataclass(frozen=True, slots=True)
 class Record:
-    """Latest record of the meter."""
+    """Latest record of the meter.
+
+    age_ms is None in a record without values: the device leaves it out until the
+    meter sends something the profile reads, for example right after a change.
+    """
 
     quality: Quality
-    age_ms: int
+    age_ms: int | None
     profile_id: str
     values: tuple[Value, ...]
 
@@ -566,7 +570,7 @@ class Record:
         )
         return cls(
             quality=Quality(data["quality"]),
-            age_ms=data["age_ms"],
+            age_ms=data.get("age_ms"),
             profile_id=data["profile"]["id"],
             values=values,
         )

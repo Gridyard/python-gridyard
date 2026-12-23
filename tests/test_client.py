@@ -267,6 +267,26 @@ async def test_state_without_record(
     assert state.boot_id == "0123456789abcdef"
 
 
+async def test_state_without_values(
+    gridyard_client: GridyardClient, device: FakeDevice
+) -> None:
+    """Test a record without values and age, before the meter sends any."""
+    response = load_fixture("state.response")
+    record = response["record"]["records"][0]
+    record |= {"quality": "partial", "values": []}
+    del record["age_ms"]
+    device.endpoints["state"] = answer(response)
+
+    state = await gridyard_client.state()
+
+    assert state.record is not None
+    assert state.record.quality is Quality.PARTIAL
+    assert state.record.age_ms is None
+    assert state.record.values == ()
+    assert state.record.power is None
+    assert not state.record.sends_power
+
+
 async def test_state_without_state(
     gridyard_client: GridyardClient, device: FakeDevice
 ) -> None:

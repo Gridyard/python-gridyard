@@ -32,6 +32,12 @@ and versions follow [Semantic Versioning](https://semver.org/).
 - `LocalPasswordRequired` and `SetupCodeRequired`, both an `InvalidAuth`, report the missing one without a login
   attempt.
 - Waiting for a restart, a detection or an update goes on after an interrupted login.
+- `Record.age_ms` can be `None`: the device sends no age in a record without values.
+
+### Fixed
+
+- `state()` failed as long as the meter sent nothing that the profile reads, for example right after a change of the
+  profile. The record then has no values and no age.
 
 ## [0.2.1] - 2026-12-22
 
